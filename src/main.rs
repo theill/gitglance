@@ -7,7 +7,7 @@ mod ui;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -187,6 +187,66 @@ enum Msg {
     ChangesLost,
 }
 
+/// A Git write to run off the UI thread; it answers with the line for the notice.
+type GitOp = Box<dyn FnOnce(&Path) -> Result<String, String> + Send>;
+
+/// Work for the watcher thread (see `App::watch`).
+enum WatchJob {
+    /// The folders searched for repos, so a new clone shows up.
+    Search(Vec<PathBuf>),
+    /// Re-read which folders of a repo to watch.
+    Repo(PathBuf),
+    /// Stop watching a repo (it was ignored).
+    Forget(PathBuf),
+}
+
+/// Owns the file watcher: adds and drops watches as jobs come in, folding a backlog of jobs into one pass.
+fn keep_watching(mut w: notify::RecommendedWatcher, rx: mpsc::Receiver<WatchJob>) {
+    use notify::{RecursiveMode, Watcher};
+    let mut searched: Vec<(PathBuf, bool)> = Vec::new();
+    let mut repos: HashMap<PathBuf, Vec<(PathBuf, bool)>> = HashMap::new();
+    // Swaps one set of watches for another. Every folder is watched again, since inotify drops the watch on a
+    // folder that is deleted, and a checkout can bring it back.
+    let apply = |w: &mut notify::RecommendedWatcher, old: &mut Vec<(PathBuf, bool)>, new: Vec<(PathBuf, bool)>| {
+        let keep: HashSet<&(PathBuf, bool)> = new.iter().collect();
+        for (d, _) in old.iter().filter(|o| !keep.contains(o)) {
+            let _ = w.unwatch(d);
+        }
+        for (d, recursive) in &new {
+            let _ = w.watch(d, if *recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive });
+        }
+        *old = new;
+    };
+    while let Ok(first) = rx.recv() {
+        let mut search = None;
+        let mut jobs: Vec<WatchJob> = Vec::new();
+        for job in std::iter::once(first).chain(rx.try_iter()) {
+            match job {
+                WatchJob::Search(dirs) => search = Some(dirs),
+                job => jobs.push(job),
+            }
+        }
+        if let Some(dirs) = search {
+            apply(&mut w, &mut searched, dirs.into_iter().map(|d| (d, false)).collect());
+        }
+        let mut done = HashSet::new();
+        for job in jobs {
+            match job {
+                WatchJob::Repo(p) if done.insert(p.clone()) => {
+                    let new = git::watch_dirs(&p);
+                    apply(&mut w, repos.entry(p).or_default(), new);
+                }
+                WatchJob::Forget(p) => {
+                    if let Some(mut old) = repos.remove(&p) {
+                        apply(&mut w, &mut old, Vec::new());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// What can be selected and opened on the detail page, in display order.
 pub enum Item {
     Commit(String),
@@ -218,10 +278,11 @@ pub enum Modal {
     Help { scroll: u16 },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Action {
     Push,
     Rebase,
+    Discard(git::FileChange),
 }
 
 pub enum View {
@@ -379,6 +440,8 @@ pub struct App {
     pub syncing: Option<SyncProgress>,
     /// Track Git writes separately from scans to keep operations from overlapping.
     operating: HashSet<PathBuf>,
+    /// Git writes waiting for the one running in their repo, oldest first, with what they do.
+    queued: HashMap<PathBuf, VecDeque<(&'static str, GitOp)>>,
     /// Live mode: re-check a repo when the file watcher sees it change (at most every `interval` while it keeps
     /// changing), and fetch every `fetch_every`. Without a watcher, every repo is re-checked every `interval`.
     pub live: bool,
@@ -387,9 +450,8 @@ pub struct App {
     /// When the repo list was last read from disk.
     last_check: Instant,
     pub last_fetch: Option<Instant>,
-    watcher: Option<notify::RecommendedWatcher>,
-    /// Folders watched on top of the scanned one: linked worktrees' git folders that live outside it.
-    watched: HashSet<PathBuf>,
+    /// Jobs for the thread that owns the file watcher (see `watch`); `None` without one.
+    watch_tx: Option<mpsc::Sender<WatchJob>>,
     /// A linked worktree's git folders, so a commit made there re-checks the worktree as well.
     git_dirs: Vec<(PathBuf, PathBuf)>,
     /// Something changed outside the known repos (a clone, a deleted folder, the ignore file); when it first did.
@@ -469,13 +531,13 @@ impl App {
             sync_requested: false,
             syncing: None,
             operating: HashSet::new(),
+            queued: HashMap::new(),
             live: !interval.is_zero(),
             interval: if interval.is_zero() { Duration::from_secs(5) } else { interval },
             fetch_every,
             last_check: Instant::now(),
             last_fetch: None,
-            watcher: None,
-            watched: HashSet::new(),
+            watch_tx: None,
             git_dirs: Vec::new(),
             rediscover_at: None,
             changes_lost: false,
@@ -709,7 +771,7 @@ impl App {
 
     fn reload_repos(&mut self) {
         self.last_check = Instant::now();
-        let paths = git::discover(&self.root, self.depth);
+        let (paths, searched) = git::discover_searching(&self.root, self.depth);
         let mut old: HashMap<PathBuf, Repo> = self.repos.drain(..).map(|r| (r.path.clone(), r)).collect();
         let root = self.root.clone();
         self.repos = paths.iter().map(|p| old.remove(p).unwrap_or_else(|| Repo::new(&root, p))).collect();
@@ -719,13 +781,23 @@ impl App {
             r.ignored = self.ignore.is_ignored(&r.rel);
         }
         self.git_dirs = self.repos.iter().flat_map(|r| git::linked_git_dirs(&r.path).into_iter().map(|d| (d, r.path.clone()))).collect();
-        self.watch_git_dirs();
+        if let Some(tx) = &self.watch_tx {
+            let _ = tx.send(WatchJob::Search(searched));
+            for r in self.repos.iter().filter(|r| r.ignored) {
+                let _ = tx.send(WatchJob::Forget(r.path.clone()));
+            }
+        }
     }
 
-    /// Watches the scanned folder for changes, so the live refresh only re-checks repos that changed and costs
-    /// nothing while nothing does. Without a watcher, it falls back to re-checking everything every `interval`.
+    /// Watches the repos for changes, so the live refresh only re-checks repos that changed and costs nothing while
+    /// nothing does. Without a watcher, it falls back to re-checking everything every `interval`.
+    ///
+    /// Only what can change `git status` is watched (see `git::watch_dirs`), never what git ignores: a recursive
+    /// watch on a folder of projects means a watch for every folder in every `node_modules`, which took a minute
+    /// to set up and could run out of inotify watches. A thread owns the watcher and keeps the watches in step
+    /// with the repos, so setting them up never holds up the screen.
     fn watch(&mut self) {
-        use notify::{event::{AccessKind, AccessMode}, EventKind, RecursiveMode, Watcher};
+        use notify::{event::{AccessKind, AccessMode}, EventKind};
         let tx = self.tx.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let msg = match res {
@@ -737,22 +809,13 @@ impl App {
             };
             let _ = tx.send(msg);
         });
-        match watcher.and_then(|mut w| w.watch(&self.root, RecursiveMode::Recursive).map(|_| w)) {
-            Ok(w) => self.watcher = Some(w),
-            Err(e) => self.notice = Some(format!("Can't watch for changes ({e}), re-checking every {}s instead", self.interval.as_secs())),
-        }
-        self.watch_git_dirs();
-    }
-
-    fn watch_git_dirs(&mut self) {
-        use notify::{RecursiveMode, Watcher};
-        let Some(w) = &mut self.watcher else { return };
-        for (dir, _) in &self.git_dirs {
-            // Inside the scanned folder it is watched already; one that holds the scanned folder would be far too much.
-            let outside = !dir.starts_with(&self.root) && !self.root.starts_with(dir);
-            if outside && !self.watched.contains(dir) && w.watch(dir, RecursiveMode::Recursive).is_ok() {
-                self.watched.insert(dir.clone());
+        match watcher {
+            Ok(w) => {
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || keep_watching(w, rx));
+                self.watch_tx = Some(tx);
             }
+            Err(e) => self.notice = Some(format!("Can't watch for changes ({e}), re-checking every {}s instead", self.interval.as_secs())),
         }
     }
 
@@ -791,7 +854,7 @@ impl App {
                     r.busy = true;
                 }
                 // Edits to files alone can't move a commit, so a re-check for those skips the log.
-                let log = !quiet || fetch || r.refs_touched || r.log.is_none() || self.watcher.is_none();
+                let log = !quiet || fetch || r.refs_touched || r.log.is_none() || self.watch_tx.is_none();
                 r.checked_at = Some(Instant::now());
                 r.touched = None;
                 r.refs_touched = false;
@@ -914,9 +977,6 @@ impl App {
     }
 
     fn open_commit(&mut self, i: usize) {
-        if self.operation_blocked(&self.repos[i].path.clone()) {
-            return;
-        }
         let r = &self.repos[i];
         let Some(Ok(s)) = &r.status else { return };
         if !s.dirty() {
@@ -978,7 +1038,7 @@ impl App {
         }
         let (path, push) = (path.clone(), *push);
         self.modal = None;
-        self.start_op(path, move |p| {
+        self.start_op(path, if push { "commit and push" } else { "commit" }, move |p| {
             let s = git::status(p)?;
             let (hash, held_back) = git::commit_all(p, &message)?;
             let note = match held_back.len() {
@@ -996,12 +1056,11 @@ impl App {
     }
 
     fn confirm_push(&mut self, i: usize) {
-        if self.operation_blocked(&self.repos[i].path.clone()) {
-            return;
-        }
+        let busy = self.busy_writing(&self.repos[i].path);
         let r = &self.repos[i];
         let Some(Ok(s)) = &r.status else { return };
-        if s.unpushed_count == 0 {
+        // While a commit or pull is running or waiting, the count is about to change: ask, and let it queue.
+        if s.unpushed_count == 0 && !busy {
             self.notice = Some(format!("{}: nothing to push", r.name));
             return;
         }
@@ -1010,14 +1069,15 @@ impl App {
             _ => "a new branch on the remote".into(),
         };
         let n = s.unpushed_count;
-        let question = format!("Push {n} commit{} on {} to {target}?", if n == 1 { "" } else { "s" }, s.branch);
+        let question = if busy {
+            format!("Push {} to {target} once the Git work running in {} is done?", s.branch, r.name)
+        } else {
+            format!("Push {n} commit{} on {} to {target}?", if n == 1 { "" } else { "s" }, s.branch)
+        };
         self.modal = Some(Modal::Confirm { path: r.path.clone(), title: " Push ", question, action: Action::Push });
     }
 
     fn update(&mut self, i: usize) {
-        if self.operation_blocked(&self.repos[i].path.clone()) {
-            return;
-        }
         let r = &self.repos[i];
         let Some(Ok(s)) = &r.status else { return };
         if !s.tracking {
@@ -1031,7 +1091,7 @@ impl App {
         let behind = s.behind;
         let plural = |n: u32| if n == 1 { "" } else { "s" };
         if s.ahead == 0 {
-            self.start_op(r.path.clone(), move |p| {
+            self.start_op(r.path.clone(), "pull", move |p| {
                 git::pull(p, false).map(|_| format!("pulled {behind} commit{}", plural(behind)))
             });
             return;
@@ -1048,11 +1108,45 @@ impl App {
         self.modal = Some(Modal::Confirm { path: r.path.clone(), title: " Update ", question, action: Action::Rebase });
     }
 
-    /// Runs a git operation off the UI thread, then rescans the repo.
-    fn start_op(&mut self, path: PathBuf, op: impl FnOnce(&Path) -> Result<String, String> + Send + 'static) {
-        if self.operation_blocked(&path) {
+    /// Runs a git operation off the UI thread, then rescans the repo. One already running in the repo (a pull, or
+    /// its step of sync all) makes it wait its turn instead; operations in other repos never wait for each other.
+    fn start_op(&mut self, path: PathBuf, what: &'static str, op: impl FnOnce(&Path) -> Result<String, String> + Send + 'static) {
+        if self.busy_writing(&path) {
+            let name = self.repo_idx(&path).map(|i| self.repos[i].name.clone()).unwrap_or_default();
+            let queue = self.queued.entry(path).or_default();
+            queue.push_back((what, Box::new(op)));
+            let ahead = match queue.len() {
+                1 => "the Git operation running there".to_string(),
+                n => format!("{} queued before it", n - 1),
+            };
+            self.notice = Some(format!("{name}: {what} queued, it runs after {ahead}"));
             return;
         }
+        self.launch(path, Box::new(op));
+    }
+
+    /// A Git write is running in the repo, or waiting to.
+    fn busy_writing(&self, path: &Path) -> bool {
+        self.operating.contains(path) || self.queued.contains_key(path)
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queued.values().map(VecDeque::len).sum()
+    }
+
+    /// Starts the next operation waiting for the repo; false when none is.
+    fn run_queued(&mut self, path: &Path) -> bool {
+        let Some(queue) = self.queued.get_mut(path) else { return false };
+        let next = queue.pop_front();
+        if queue.is_empty() {
+            self.queued.remove(path);
+        }
+        let Some((_, op)) = next else { return false };
+        self.launch(path.to_path_buf(), op);
+        true
+    }
+
+    fn launch(&mut self, path: PathBuf, op: GitOp) {
         self.operating.insert(path.clone());
         if let Some(i) = self.repo_idx(&path) {
             let r = &mut self.repos[i];
@@ -1068,14 +1162,6 @@ impl App {
         });
     }
 
-    fn operation_blocked(&mut self, path: &Path) -> bool {
-        if self.sync_requested || self.syncing.is_some() || self.operating.contains(path) {
-            self.notice = Some("A Git operation is already running; wait for it to finish".into());
-            return true;
-        }
-        false
-    }
-
     fn sync_all(&mut self) {
         if self.sync_requested || self.syncing.is_some() {
             self.notice = Some("Sync is already running".into());
@@ -1089,7 +1175,7 @@ impl App {
     }
 
     fn start_sync_if_ready(&mut self) {
-        if !self.sync_requested || !self.operating.is_empty() || self.repos.iter().any(|r| r.busy || r.checking) {
+        if !self.sync_requested || !self.operating.is_empty() || !self.queued.is_empty() || self.repos.iter().any(|r| r.busy || r.checking) {
             return;
         }
         self.sync_requested = false;
@@ -1149,8 +1235,11 @@ impl App {
         if let Some(i) = self.repo_idx(&path) {
             self.repos[i].sync_issue = issue;
         }
-        // Refresh quietly so bulk sync doesn't trigger AI summaries.
-        self.spawn_scan(vec![path], false, true);
+        // Anything you started in the repo meanwhile goes next; otherwise refresh quietly, so bulk sync doesn't trigger
+        // AI summaries.
+        if !self.run_queued(&path) {
+            self.spawn_scan(vec![path], false, true);
+        }
     }
 
     fn modal_key(&mut self, k: KeyEvent) {
@@ -1174,11 +1263,12 @@ impl App {
             },
             Some(Modal::Confirm { path, action, .. }) => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    let (path, action) = (path.clone(), *action);
+                    let (path, action) = (path.clone(), action.clone());
                     self.modal = None;
                     match action {
-                        Action::Push => self.start_op(path, |p| git::status(p).and_then(|s| git::push(p, &s))),
-                        Action::Rebase => self.start_op(path, |p| {
+                        Action::Discard(f) => self.start_op(path, "discard", move |p| git::discard(p, &f)),
+                        Action::Push => self.start_op(path, "push", |p| git::status(p).and_then(|s| git::push(p, &s))),
+                        Action::Rebase => self.start_op(path, "rebase", |p| {
                             git::pull(p, true).map(|_| "rebased onto upstream, press P to push".to_string())
                         }),
                     }
@@ -1217,7 +1307,7 @@ impl App {
             Some(t) => t.elapsed() >= every,
             None => !self.repos.iter().any(|r| r.busy),
         });
-        let Some(_) = &self.watcher else {
+        let Some(_) = &self.watch_tx else {
             if fetch || self.last_check.elapsed() >= self.interval {
                 self.rescan(fetch, true);
             }
@@ -1308,6 +1398,10 @@ impl App {
                 let status = *status;
                 r.busy = false;
                 r.checking = false;
+                // The log is read when the index or a ref moved (or on a full scan): the tracked folders may have too.
+                if let (Some(tx), Some(_), Ok(_)) = (&self.watch_tx, &log, &status) {
+                    let _ = tx.send(WatchJob::Repo(path.clone()));
+                }
                 let new_commits = matches!((&r.status, &status), (Some(Ok(old)), Ok(new)) if old.last_commit_ts != new.last_commit_ts || old.ahead != new.ahead || old.behind != new.behind);
                 if matches!((&r.status, &status), (Some(Ok(old)), Ok(new)) if old != new) {
                     r.changed_at = Some(Instant::now());
@@ -1371,7 +1465,10 @@ impl App {
                     Ok(m) => format!("{name}: {m} ✓"),
                     Err(e) => format!("{name}: {e}"),
                 });
-                self.spawn_scan(vec![path], false, false);
+                // The next one checks the repo as it finds it, so a failure here doesn't stop it.
+                if !self.run_queued(&path) {
+                    self.spawn_scan(vec![path], false, false);
+                }
             }
             Msg::Synced { path, result } => self.sync_done(path, result),
             Msg::Changed(paths) => {
@@ -1433,6 +1530,26 @@ impl App {
         }
         let title = r.name.clone();
         self.show_text(title, text);
+    }
+
+    /// Asks before throwing away the uncommitted changes to the highlighted file.
+    fn confirm_discard(&mut self, i: usize, item: Option<Item>) {
+        let Some(Item::File(f)) = item else {
+            self.notice = Some("Highlight a changed file (↑↓) to discard its changes".into());
+            return;
+        };
+        let question = match f.code.as_str() {
+            "??" if f.path.ends_with('/') => format!("Delete the new folder {} and everything in it?", f.path),
+            "??" => format!("Delete the new file {}?", f.path),
+            _ if f.submodule.is_some() => format!(
+                "{} is a submodule checked out at a different commit.\n\nCheck out the commit this repo records (git submodule update)?",
+                f.path
+            ),
+            c if c.starts_with('A') => format!("Delete {}? It is new, so there is no earlier version.", f.path),
+            _ => format!("Discard all changes to {}, staged and unstaged?\n\nIt goes back to the last commit.", f.path),
+        };
+        let path = self.repos[i].path.clone();
+        self.modal = Some(Modal::Confirm { path, title: " Discard ", question, action: Action::Discard(f) });
     }
 
     fn open_item(&mut self, i: usize, item: Item) {
@@ -1739,6 +1856,12 @@ impl App {
                     self.open_in_file_manager(i);
                 }
             }
+            KeyCode::Char('x') => {
+                let picked = sel.and_then(|s| items.into_iter().nth(s));
+                if let Some(i) = self.repo_idx(&path) {
+                    self.confirm_discard(i, picked);
+                }
+            }
             KeyCode::Char('t') => self.handoff = Some((path, Vec::new())),
             KeyCode::Char('A') | KeyCode::Char('R') => {
                 if let Some(i) = self.repo_idx(&path) {
@@ -2010,8 +2133,13 @@ mod tests {
         assert!(app.sync_requested, "sync waits for the startup scan");
         assert!(!app.on_key(key));
         assert!(app.notice.as_deref().unwrap().contains("already running"));
-        // Check that a per-repo write can't race the queued batch.
-        app.start_op(dir.0.join("hidden"), |_| panic!("overlapping operation must not start"));
+        // A write started while the sync waits runs first, and the sync waits for it.
+        let ran = Arc::new(Mutex::new(false));
+        let flag = ran.clone();
+        app.start_op(dir.0.join("hidden"), "test", move |_| {
+            *flag.lock().unwrap() = true;
+            Ok("done".into())
+        });
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             app.refresh_if_due();
@@ -2023,6 +2151,7 @@ mod tests {
                 app.handle(msg);
             }
         }
+        assert!(*ran.lock().unwrap(), "the write ran");
         // No results page: the list stays put, and only the failed repo gets a marker.
         assert!(matches!(app.view, View::List));
         assert_eq!(app.notice.as_deref(), Some("Synced 2 repos: 1 needs a look (marked !)"));
@@ -2049,7 +2178,7 @@ mod tests {
         assert!(row("hidden").is_none_or(|l| !l.contains('!')), "{screen:#?}");
         // A successful operation on the repo clears its marker.
         let path = dir.0.join("broken");
-        app.start_op(path.clone(), |_| Ok("done".into()));
+        app.start_op(path.clone(), "test", |_| Ok("done".into()));
         while app.operating.contains(&path) || app.repos.iter().any(|r| r.busy || r.checking) {
             app.handle(app.rx.recv_timeout(Duration::from_secs(5)).unwrap());
         }
@@ -2198,5 +2327,91 @@ mod tests {
         assert!(!key(&mut app, KeyCode::Esc));
         assert!(matches!(&app.view, View::Detail { path: p, .. } if *p == path));
         assert!(key(&mut app, KeyCode::Esc), "esc on the details page quits");
+    }
+
+    #[test]
+    fn x_on_the_details_page_discards_the_highlighted_file_after_asking() {
+        let dir = git::tests::TestDir::new();
+        let path = dir.0.join("solo");
+        git::git(&dir.0, &["init", "--quiet", "--initial-branch=main", path.to_str().unwrap()]).unwrap();
+        std::fs::write(path.join("a.txt"), "original\n").unwrap();
+        git::git(&path, &["add", "a.txt"]).unwrap();
+        let c = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        git::git(&path, &[&c[..], &["commit", "-qm", "base"]].concat()).unwrap();
+        std::fs::write(path.join("a.txt"), "original   \n").unwrap();
+        std::fs::write(path.join("b.txt"), "scratch\n").unwrap();
+        let mut app = App::new(path.clone(), 0, false, false, Duration::ZERO, None);
+        app.single = true;
+        app.rescan(false, false);
+        app.open_detail(0);
+        settle(&mut app);
+        let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        // Nothing highlighted: x only explains itself.
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.modal.is_none() && app.notice.is_some());
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.modal, Some(Modal::Confirm { question, .. }) if question.contains("a.txt")));
+        // n keeps the change.
+        key(&mut app, KeyCode::Char('n'));
+        assert!(app.modal.is_none());
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Char('y'));
+        while !app.operating.is_empty() || app.repos.iter().any(|r| r.busy || r.checking) {
+            app.handle(app.rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "original\n");
+        assert!(path.join("b.txt").exists(), "only the highlighted file is touched");
+        // The highlight moves onto what is left, and the new file goes the same way.
+        screen(&mut app);
+        assert!(matches!(app.view, View::Detail { sel: Some(0), .. }));
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Enter);
+        while !app.operating.is_empty() || app.repos.iter().any(|r| r.busy || r.checking) {
+            app.handle(app.rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert!(!path.join("b.txt").exists());
+    }
+
+    #[test]
+    fn git_writes_in_a_busy_repo_wait_their_turn_and_other_repos_go_ahead() {
+        let dir = git::tests::TestDir::new();
+        for name in ["one", "two"] {
+            git::git(&dir.0, &["init", "--quiet", "--initial-branch=main", dir.0.join(name).to_str().unwrap()]).unwrap();
+        }
+        let mut app = App::new(dir.0.clone(), 2, false, false, Duration::ZERO, None);
+        app.rescan(false, false);
+        settle(&mut app);
+        let (one, two) = (dir.0.join("one"), dir.0.join("two"));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let log = |what: &'static str| {
+            let order = order.clone();
+            move |_: &Path| {
+                order.lock().unwrap().push(what);
+                Ok(what.to_string())
+            }
+        };
+        // A pull that holds until the test lets it go.
+        let (release, hold) = mpsc::channel::<()>();
+        let first = log("pull");
+        app.start_op(one.clone(), "pull", move |p| {
+            hold.recv().unwrap();
+            first(p)
+        });
+        app.start_op(one.clone(), "commit", log("commit"));
+        app.start_op(one.clone(), "push", log("push"));
+        assert_eq!(app.queued_count(), 2);
+        assert!(app.notice.as_deref().unwrap().contains("push queued, it runs after 1 queued before it"), "{:?}", app.notice);
+        assert!(screen(&mut app)[0].contains("2 Git operations queued"));
+        // Another repo doesn't wait.
+        app.start_op(two.clone(), "commit", log("other repo"));
+        while order.lock().unwrap().is_empty() {
+            app.handle(app.rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        release.send(()).unwrap();
+        while !app.operating.is_empty() || app.queued_count() > 0 || app.repos.iter().any(|r| r.busy || r.checking) {
+            app.handle(app.rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert_eq!(*order.lock().unwrap(), ["other repo", "pull", "commit", "push"]);
     }
 }

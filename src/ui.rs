@@ -229,6 +229,10 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
     } else if busy > 0 {
         spans.push(format!("   {} scanning {busy}", spin(app.tick)).cyan());
     }
+    match app.queued_count() {
+        0 => {}
+        n => spans.push(format!("   {n} Git operation{} queued", if n == 1 { "" } else { "s" }).cyan()),
+    }
     if thinking > 0 {
         spans.push(format!("   {} summarizing {thinking}", spin(app.tick)).magenta());
     }
@@ -287,6 +291,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("↑↓", "highlight a commit or file"),
             ("⏎", "open it: git show, or the file's diff"),
+            ("x", "discard the highlighted file's changes"),
             ("n / p", "next / previous repo"),
             ("s", "regenerate the AI summary"),
             ("c P u d", "commit, push, pull, diff"),
@@ -416,6 +421,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
         View::Detail { .. } if app.single => &[
             ("esc", "close"),
             ("⏎", "open"),
+            ("x", "discard"),
             ("c", "commit"),
             ("P", "push"),
             ("u", "pull"),
@@ -426,6 +432,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
         View::Detail { .. } => &[
             ("esc", "back"),
             ("⏎", "open"),
+            ("x", "discard"),
             ("n/p", "next/prev"),
             ("c", "commit"),
             ("P", "push"),
@@ -863,6 +870,12 @@ const PANEL_W: u16 = 52;
 fn detail(f: &mut Frame, area: Rect, app: &mut App) {
     let View::Detail { ref path, scroll, sel } = app.view else { return };
     let Some(i) = app.repo_idx(&path.clone()) else { return };
+    // A discarded or committed file can leave the highlight past the end: keep it on the last item instead.
+    let count = match &app.repos[i].status {
+        Some(Ok(s)) => crate::detail_items(s).len(),
+        _ => 0,
+    };
+    let sel = sel.filter(|_| count > 0).map(|s| s.min(count - 1));
     let (mut lines, items) = detail_lines(&app.repos[i], app.tick, sel);
     let area = if area.width >= SIDE_BY_SIDE {
         let [main, side] = Layout::horizontal([Constraint::Min(40), Constraint::Length(PANEL_W)]).areas(area);
@@ -896,8 +909,9 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
             scroll = (row + 2).saturating_sub(height);
         }
     }
-    if let View::Detail { scroll: s, .. } = &mut app.view {
+    if let View::Detail { scroll: s, sel: highlighted, .. } = &mut app.view {
         *s = scroll as u16;
+        *highlighted = sel;
     }
     let p = Paragraph::new(lines)
         .wrap(Wrap { trim: false })

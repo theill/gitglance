@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 pub struct FileChange {
     pub code: String,
     pub path: String,
+    /// A submodule: git's `S<c><m><u>` field (commit changed, tracked changes, untracked files inside it).
+    pub submodule: Option<String>,
     pub added: Option<u32>,
     pub removed: Option<u32>,
 }
@@ -44,7 +46,7 @@ impl Status {
         self.dirty() || self.unpushed_count > 0 || self.behind > 0
     }
 
-    fn add(&mut self, xy: &str, path: &str) {
+    fn add(&mut self, xy: &str, sub: &str, path: &str) {
         let b = xy.as_bytes();
         if b.first() != Some(&b'.') {
             self.staged += 1;
@@ -55,6 +57,7 @@ impl Status {
         self.files.push(FileChange {
             code: xy.replace('.', " "),
             path: path.to_string(),
+            submodule: sub.starts_with('S').then(|| sub.to_string()),
             ..Default::default()
         });
     }
@@ -94,6 +97,50 @@ fn run(repo: &Path, args: &[&str], input: Option<&str>) -> Result<String, String
         let err = String::from_utf8_lossy(&out.stderr);
         let err = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout) } else { err };
         Err(err.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · "))
+    }
+}
+
+/// Throws away the uncommitted changes to one file: a tracked file goes back to its last commit (staged and
+/// unstaged edits alike), a new file is deleted, and a submodule goes back to the commit the repo records.
+/// Renames and conflicts are left for the terminal. Fails unless the file is clean afterwards.
+pub fn discard(repo: &Path, f: &FileChange) -> Result<String, String> {
+    let done = match &f.submodule {
+        Some(sub) => discard_submodule(repo, &f.path, sub)?,
+        None => discard_file(repo, f)?,
+    };
+    if status(repo)?.files.iter().any(|c| c.path == f.path) {
+        return Err(format!("git ran, but {} still shows as changed", f.path));
+    }
+    Ok(done)
+}
+
+/// Checks the submodule out at the commit the repo records (`git submodule update`), fetching it if need be. Refuses
+/// when that could lose work: changes inside the submodule, or a checked-out commit that no branch or tag holds.
+fn discard_submodule(repo: &Path, path: &str, sub: &str) -> Result<String, String> {
+    if sub.contains(['M', 'U']) {
+        return Err(format!("{path} has changes inside it; discard those in the submodule first"));
+    }
+    let inner = repo.join(path);
+    if inner.join(".git").exists() && git(&inner, &["for-each-ref", "--count=1", "--contains", "HEAD"])?.trim().is_empty() {
+        let at = git(&inner, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+        return Err(format!("{path} is at {}, which is on no branch; discarding would lose it", at.trim()));
+    }
+    git(repo, &["restore", "--source=HEAD", "--staged", "--", path])?;
+    git(repo, &["submodule", "update", "--init", "--", path])?;
+    let at = git(&inner, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    Ok(format!("checked out {path} at {}, the commit this repo records", at.trim()))
+}
+
+fn discard_file(repo: &Path, f: &FileChange) -> Result<String, String> {
+    let index = f.code.chars().next().unwrap_or(' ');
+    match (f.code.as_str(), index) {
+        ("??", _) => git(repo, &["clean", "-f", "-d", "--", &f.path]).map(|_| format!("deleted {}", f.path)),
+        ("UU", _) => Err(format!("{} has a merge conflict; resolve it in the terminal", f.path)),
+        (_, 'R' | 'C') => Err(format!("{} was renamed; discard it in the terminal", f.path)),
+        // Added to the index but not in the last commit: nothing to go back to, so it goes.
+        (_, 'A') => git(repo, &["rm", "-f", "-q", "--", &f.path]).map(|_| format!("deleted {}", f.path)),
+        _ => git(repo, &["restore", "--source=HEAD", "--staged", "--worktree", "--", &f.path])
+            .map(|_| format!("discarded changes to {}", f.path)),
     }
 }
 
@@ -154,12 +201,45 @@ pub fn push(repo: &Path, s: &Status) -> Result<String, String> {
     Ok(format!("pushed {} to {remote}", s.branch))
 }
 
-pub fn discover(root: &Path, depth: usize) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// The repos below `root`, and the folders that were looked through to find them: a new repo can only turn up in
+/// one of those, so watching them is enough to notice a clone.
+pub fn discover_searching(root: &Path, depth: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut out, mut searched) = (Vec::new(), Vec::new());
     if is_repo(root) {
         out.push(root.to_path_buf());
     }
-    walk(root, depth, &mut out);
+    walk(root, depth, &mut out, &mut searched);
+    (out, searched)
+}
+
+/// The folders to watch so that every change `git status` can see shows up, without watching what git ignores
+/// (`node_modules`, build output, caches): each folder holding a tracked file, non-recursively, plus the git folder
+/// (HEAD, index) and its refs. A file in a new untracked folder doesn't change `git status` (it lists the folder),
+/// and once it is added the index changes, which re-checks the repo and picks the folder up here.
+/// `true` marks a folder to watch recursively.
+pub fn watch_dirs(repo: &Path) -> Vec<(PathBuf, bool)> {
+    let mut dirs = std::collections::BTreeSet::new();
+    dirs.insert(repo.to_path_buf());
+    for f in git(repo, &["ls-files", "-z"]).unwrap_or_default().split('\0') {
+        let mut p = Path::new(f);
+        while let Some(parent) = p.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !dirs.insert(repo.join(parent)) {
+                break;
+            }
+            p = parent;
+        }
+    }
+    let mut out: Vec<(PathBuf, bool)> = dirs.into_iter().map(|d| (d, false)).collect();
+    if let Ok(g) = git(repo, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]) {
+        let mut lines = g.lines().map(PathBuf::from);
+        if let (Some(git_dir), Some(common)) = (lines.next(), lines.next()) {
+            if git_dir != common {
+                out.push((git_dir, false));
+            }
+            out.push((common.join("refs"), true));
+            out.push((common, false));
+        }
+    }
     out
 }
 
@@ -192,11 +272,12 @@ pub fn linked_git_dirs(repo: &Path) -> Vec<PathBuf> {
     vec![gitdir.clone(), common.to_path_buf()]
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, searched: &mut Vec<PathBuf>) {
     if depth == 0 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
+    searched.push(dir.to_path_buf());
     let mut dirs: Vec<PathBuf> = rd
         .filter_map(|e| e.ok())
         .filter(|e| {
@@ -212,7 +293,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if is_repo(&d) {
             out.push(d);
         } else {
-            walk(&d, depth - 1, out);
+            walk(&d, depth - 1, out, searched);
         }
     }
 }
@@ -247,14 +328,14 @@ pub fn status(repo: &Path) -> Result<Status, String> {
             Some('1') => {
                 let f: Vec<&str> = rec.splitn(9, ' ').collect();
                 if f.len() == 9 {
-                    s.add(f[1], f[8]);
+                    s.add(f[1], f[2], f[8]);
                 }
             }
             Some('2') => {
                 let f: Vec<&str> = rec.splitn(10, ' ').collect();
                 recs.next(); // original path of the rename
                 if f.len() == 10 {
-                    s.add(f[1], f[9]);
+                    s.add(f[1], f[2], f[9]);
                 }
             }
             Some('u') => {
@@ -883,6 +964,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn discard_restores_tracked_files_and_deletes_new_ones() {
+        let (_dir, _, local, _) = setup();
+        commit(&local, "kept", "original\n");
+        std::fs::write(local.join("kept"), "tweaked\n").unwrap();
+        std::fs::write(local.join("base"), "staged edit").unwrap();
+        git(&local, &["add", "base"]).unwrap();
+        std::fs::write(local.join("base"), "staged, then edited again").unwrap();
+        std::fs::write(local.join("scratch"), "new").unwrap();
+        std::fs::create_dir(local.join("tmp")).unwrap();
+        std::fs::write(local.join("tmp/a"), "new").unwrap();
+        std::fs::write(local.join("added"), "new").unwrap();
+        git(&local, &["add", "added"]).unwrap();
+        let s = status(&local).unwrap();
+        assert_eq!(s.files.len(), 5);
+        for f in &s.files {
+            discard(&local, f).unwrap_or_else(|e| panic!("{}: {e}", f.path));
+        }
+        assert!(status(&local).unwrap().files.is_empty(), "everything is back to the last commit");
+        assert_eq!(std::fs::read_to_string(local.join("kept")).unwrap(), "original\n");
+        assert_eq!(std::fs::read_to_string(local.join("base")).unwrap(), "base");
+        assert!(!local.join("scratch").exists() && !local.join("tmp").exists() && !local.join("added").exists());
+
+        git(&local, &["mv", "kept", "moved"]).unwrap();
+        let s = status(&local).unwrap();
+        assert!(discard(&local, &s.files[0]).is_err(), "renames are left alone");
+    }
+
+    #[test]
     fn linked_git_dirs_follow_real_worktrees_only() {
         let (dir, _, local, _) = setup();
         assert!(linked_git_dirs(&local).is_empty(), "an ordinary repo keeps its git folder inside");
@@ -994,6 +1103,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn discard_puts_a_submodule_back_on_the_recorded_commit_unless_work_would_be_lost() {
+        let (dir, _, local, _) = setup();
+        let lib = dir.0.join("lib");
+        git(&dir.0, &["init", "--quiet", "--initial-branch=main", lib.to_str().unwrap()]).unwrap();
+        commit(&lib, "f", "one");
+        commit(&lib, "f", "two");
+        git(&local, &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", lib.to_str().unwrap(), "lib"]).unwrap();
+        commit(&local, "base", "with lib");
+        let recorded = head(&local.join("lib")).trim().to_string();
+        let changed = || status(&local).unwrap().files.into_iter().find(|f| f.path == "lib");
+        assert!(changed().is_none());
+
+        // An older commit that a branch still holds: back to the recorded one.
+        git(&local.join("lib"), &["checkout", "--quiet", "HEAD~1"]).unwrap();
+        let f = changed().expect("the submodule moved");
+        assert!(f.submodule.is_some());
+        discard(&local, &f).unwrap();
+        assert_eq!(head(&local.join("lib")).trim(), recorded);
+        assert!(changed().is_none());
+
+        // Changes inside it, or a commit no branch holds, would be lost: refused, and nothing moves.
+        std::fs::write(local.join("lib/f"), "edited").unwrap();
+        assert!(discard(&local, &changed().unwrap()).unwrap_err().contains("changes inside"));
+        commit(&local.join("lib"), "f", "detached");
+        let orphan = head(&local.join("lib"));
+        git(&local.join("lib"), &["checkout", "--quiet", "--detach"]).unwrap();
+        git(&local.join("lib"), &["branch", "--quiet", "-f", "main", &recorded]).unwrap();
+        assert!(discard(&local, &changed().unwrap()).unwrap_err().contains("on no branch"));
+        assert_eq!(head(&local.join("lib")), orphan);
+    }
+
+    #[test]
+    fn watch_dirs_cover_tracked_folders_and_git_but_not_ignored_ones() {
+        let (_dir, _, local, _) = setup();
+        for d in ["src/deep", "node_modules/pkg/lib", "scratch"] {
+            std::fs::create_dir_all(local.join(d)).unwrap();
+        }
+        std::fs::write(local.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(local.join("node_modules/pkg/lib/x.js"), "").unwrap();
+        std::fs::write(local.join("scratch/notes"), "").unwrap();
+        commit(&local, "src/deep/a.rs", "a");
+        let dirs = watch_dirs(&local);
+        let git_dir = local.join(".git").canonicalize().unwrap();
+        let has = |p: &Path, recursive: bool| dirs.contains(&(p.to_path_buf(), recursive));
+        assert!(has(&local, false) && has(&local.join("src"), false) && has(&local.join("src/deep"), false), "{dirs:?}");
+        assert!(has(&git_dir, false) && has(&git_dir.join("refs"), true), "{dirs:?}");
+        assert!(!dirs.iter().any(|(d, _)| d.starts_with(local.join("node_modules")) || d.starts_with(local.join("scratch"))), "{dirs:?}");
+        assert_eq!(dirs.len(), 5, "{dirs:?}");
+    }
+
+    #[test]
     fn discover_skips_folders_with_an_empty_git_dir() {
         let dir = TestDir::new();
         std::fs::create_dir(dir.0.join(".git")).unwrap();
@@ -1004,7 +1164,9 @@ pub(crate) mod tests {
         commit(&repo, "base", "base");
         let linked = dir.0.join("linked");
         git(&repo, &["worktree", "add", "--quiet", "-b", "side", linked.to_str().unwrap()]).unwrap();
-        assert_eq!(discover(&dir.0, 3), vec![group.join("repo"), linked]);
+        let (repos, searched) = discover_searching(&dir.0, 3);
+        assert_eq!(repos, vec![group.join("repo"), linked]);
+        assert!(searched.contains(&dir.0) && searched.contains(&group), "{searched:?}");
     }
 
     #[test]

@@ -70,6 +70,8 @@ gitglance --repo ~/code/api
 
 In the detail view, commits you are behind on are listed under **Incoming** (hash, age and subject, up to 50; `d` shows them all). `↑↓` highlights an incoming or unpushed commit or a changed file and `⏎` opens it: a commit as its full `git show`, a file as its diff (or its contents, if it's new). Esc goes back to the same spot. `n`/`p` jumps to the next or previous repo.
 
+`x` on a highlighted file discards its uncommitted changes, after a y/n confirmation: a tracked file goes back to its last commit (staged and unstaged edits alike, `git restore --source=HEAD --staged --worktree`), a new file or folder is deleted, and a submodule is checked out at the commit the repo records (`git submodule update`). It refuses when work could be lost: a submodule with changes inside it, or one on a commit no branch holds. Renamed files and merge conflicts are left for the terminal. If the file still shows as changed afterwards, it says so instead of reporting success.
+
 A `●` in front of a repo means a background re-check just found it changed (the last minute), and a dim `•` means it changed in the last ten.
 
 Columns: **STATE** `S` staged, `M` modified, `?` untracked, `U` conflicts, `≡` stashes. **SYNC** `↑` ahead, `↓` behind (as of the last fetch), `unpushed` for a branch with no upstream, `local` for no remote.
@@ -114,7 +116,7 @@ If the repo has changes and no summary yet, the AI summary starts on its own onc
 
 ## Live dashboard
 
-gitglance watches the folder for file changes and re-checks a repo as soon as something in it changes, so it uses no CPU while nothing does. A repo that keeps changing (a build, an agent at work) is re-checked at most every 5 seconds. It also runs `git fetch --all` on every repo every 5 minutes (the first fetch starts right after the opening scan). Changes made elsewhere, by you in an editor or by an agent in another session, show up without a key press:
+gitglance watches the folder for file changes and re-checks a repo as soon as something in it changes, so it uses no CPU while nothing does. It only watches what `git status` can see (folders with tracked files, and `.git`), never ignored folders like `node_modules` or `target`, so it starts at once even in a folder with hundreds of thousands of subfolders. A repo that keeps changing (a build, an agent at work) is re-checked at most every 5 seconds. It also runs `git fetch --all` on every repo every 5 minutes (the first fetch starts right after the opening scan). Changes made elsewhere, by you in an editor or by an agent in another session, show up without a key press:
 
 - New, changed or cleaned-up repos appear and disappear from the list, and repos cloned into the folder show up too.
 - Repos that changed get a `●` marker; the detail view says how long ago.
@@ -166,6 +168,8 @@ Uncommitted changes are stashed for the pull and restored afterwards.
 ## Syncing every repo (`U`)
 
 Press `U` (Shift+U) in the list or detail view to sync every non-ignored repository in the scanned folder, including repos hidden by a filter or by the changes-only view. It discovers new repos first and waits for current scans and Git operations to finish.
+
+Git operations never get refused for being busy. A commit, push, pull or discard started in a repo where one is already running (a pull, or that repo's step of a sync) waits its turn and runs right after, in the order you started them; the header shows how many are queued. Operations in different repos don't wait for each other.
 
 The batch runs in the background, with progress in the header. Each repo fetches all remotes, then fast-forwards its current branch if it is behind its upstream, or pushes it if it is ahead. Only commits you've already made are pushed; uncommitted changes stay uncommitted. Branches without an upstream aren't published. Your live AI-summary settings still apply when repo status changes.
 
