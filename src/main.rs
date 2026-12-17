@@ -2415,7 +2415,10 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
             if animating {
                 app.tick = app.tick.wrapping_add(1);
             }
-            terminal.draw(|f| ui::draw(f, app))?;
+            terminal.draw(|f| {
+                ui::draw(f, app);
+                ui::blank_under_wide(f.buffer_mut());
+            })?;
             drawn = Instant::now();
             changed = false;
         }

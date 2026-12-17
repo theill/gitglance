@@ -103,6 +103,18 @@ pub fn emojify(s: &str) -> String {
     out
 }
 
+/// Makes every wide character blank its two columns before it's drawn. Some terminals give an emoji only one, and what
+/// was in the second before would stay on screen. Blanking it afterwards would cut the emoji in half in the others.
+pub fn blank_under_wide(buf: &mut Buffer) {
+    const TWO: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
+    for cell in &mut buf.content {
+        if !cell.symbol().is_ascii() && Span::raw(cell.symbol()).width() == 2 {
+            let symbol = format!("  \u{8}\u{8}{}", cell.symbol());
+            cell.set_symbol(&symbol).set_diff_option(ratatui::buffer::CellDiffOption::ForcedWidth(TWO));
+        }
+    }
+}
+
 fn trunc(s: &str, w: usize) -> String {
     if s.chars().count() <= w {
         s.to_string()
@@ -1520,5 +1532,20 @@ mod tests {
         // Times, unknown codes and stray colons stay as written.
         assert_eq!(emojify("Meet at 10:30: :nope: and a:b"), "Meet at 10:30: :nope: and a:b");
         assert_eq!(emojify("ends with :"), "ends with :");
+    }
+
+    #[test]
+    fn an_emoji_leaves_nothing_of_what_was_under_it() {
+        let area = Rect::new(0, 0, 8, 1);
+        let line = |text: &str| {
+            let mut b = Buffer::empty(area);
+            Line::from(text.to_string()).render(area, &mut b);
+            blank_under_wide(&mut b);
+            b
+        };
+        let (before, after) = (line("xr Local"), line("✨ Local"));
+        let drawn: Vec<(u16, String)> = before.diff(&after).into_iter().map(|(x, _, c)| (x, c.symbol().to_string())).collect();
+        assert_eq!(drawn, [(0, "  \u{8}\u{8}✨".to_string())], "in one go, with nothing written over its second half");
+        assert!(after.diff(&line("✨ Local")).is_empty());
     }
 }
