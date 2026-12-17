@@ -4,6 +4,7 @@ mod git;
 mod ignore;
 mod theme;
 mod ui;
+mod watch;
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -210,6 +211,8 @@ enum Msg {
     Changed(Vec<PathBuf>),
     /// The watcher dropped events, so anything may have changed.
     ChangesLost,
+    /// The watcher stopped, so nothing reports changes anymore.
+    WatchFailed(String),
     /// The running Claude sessions.
     Agents(Result<Vec<agents::Session>, String>),
     /// A Claude session started, stopped or changed state.
@@ -218,63 +221,6 @@ enum Msg {
 
 /// A Git write to run off the UI thread; it answers with the line for the notice.
 type GitOp = Box<dyn FnOnce(&Path) -> Result<String, String> + Send>;
-
-/// Work for the watcher thread (see `App::watch`).
-enum WatchJob {
-    /// The folders searched for repos, so a new clone shows up.
-    Search(Vec<PathBuf>),
-    /// Re-read which folders of a repo to watch.
-    Repo(PathBuf),
-    /// Stop watching a repo (it was ignored).
-    Forget(PathBuf),
-}
-
-/// Owns the file watcher: adds and drops watches as jobs come in, folding a backlog of jobs into one pass.
-fn keep_watching(mut w: notify::RecommendedWatcher, rx: mpsc::Receiver<WatchJob>) {
-    use notify::{RecursiveMode, Watcher};
-    let mut searched: Vec<(PathBuf, bool)> = Vec::new();
-    let mut repos: HashMap<PathBuf, Vec<(PathBuf, bool)>> = HashMap::new();
-    // Swaps one set of watches for another. Every folder is watched again, since inotify drops the watch on a
-    // folder that is deleted, and a checkout can bring it back.
-    let apply = |w: &mut notify::RecommendedWatcher, old: &mut Vec<(PathBuf, bool)>, new: Vec<(PathBuf, bool)>| {
-        let keep: HashSet<&(PathBuf, bool)> = new.iter().collect();
-        for (d, _) in old.iter().filter(|o| !keep.contains(o)) {
-            let _ = w.unwatch(d);
-        }
-        for (d, recursive) in &new {
-            let _ = w.watch(d, if *recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive });
-        }
-        *old = new;
-    };
-    while let Ok(first) = rx.recv() {
-        let mut search = None;
-        let mut jobs: Vec<WatchJob> = Vec::new();
-        for job in std::iter::once(first).chain(rx.try_iter()) {
-            match job {
-                WatchJob::Search(dirs) => search = Some(dirs),
-                job => jobs.push(job),
-            }
-        }
-        if let Some(dirs) = search {
-            apply(&mut w, &mut searched, dirs.into_iter().map(|d| (d, false)).collect());
-        }
-        let mut done = HashSet::new();
-        for job in jobs {
-            match job {
-                WatchJob::Repo(p) if done.insert(p.clone()) => {
-                    let new = git::watch_dirs(&p);
-                    apply(&mut w, repos.entry(p).or_default(), new);
-                }
-                WatchJob::Forget(p) => {
-                    if let Some(mut old) = repos.remove(&p) {
-                        apply(&mut w, &mut old, Vec::new());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
 
 /// What can be selected and opened on the detail page, in display order.
 pub enum Item {
@@ -507,7 +453,7 @@ pub struct App {
     last_check: Instant,
     pub last_fetch: Option<Instant>,
     /// Jobs for the thread that owns the file watcher (see `watch`); `None` without one.
-    watch_tx: Option<mpsc::Sender<WatchJob>>,
+    watch_tx: Option<mpsc::Sender<watch::Job>>,
     /// A linked worktree's git folders, so a commit made there re-checks the worktree as well.
     git_dirs: Vec<(PathBuf, PathBuf)>,
     /// Something changed outside the known repos (a clone, a deleted folder, the ignore file); when it first did.
@@ -850,9 +796,9 @@ impl App {
         }
         self.git_dirs = self.repos.iter().flat_map(|r| git::linked_git_dirs(&r.path).into_iter().map(|d| (d, r.path.clone()))).collect();
         if let Some(tx) = &self.watch_tx {
-            let _ = tx.send(WatchJob::Search(searched));
+            let _ = tx.send(watch::Job::Search(searched));
             for r in self.repos.iter().filter(|r| r.ignored) {
-                let _ = tx.send(WatchJob::Forget(r.path.clone()));
+                let _ = tx.send(watch::Job::Forget(r.path.clone()));
             }
         }
         self.assign_agents();
@@ -939,32 +885,24 @@ impl App {
 
     /// Watches the repos for changes, so the live refresh only re-checks repos that changed and costs nothing while
     /// nothing does. Without a watcher, it falls back to re-checking everything every `interval`.
-    ///
-    /// Only what can change `git status` is watched (see `git::watch_dirs`), never what git ignores: a recursive
-    /// watch on a folder of projects means a watch for every folder in every `node_modules`, which took a minute
-    /// to set up and could run out of inotify watches. A thread owns the watcher and keeps the watches in step
-    /// with the repos, so setting them up never holds up the screen.
     fn watch(&mut self) {
-        use notify::{event::{AccessKind, AccessMode}, EventKind};
         let tx = self.tx.clone();
-        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let msg = match res {
-                Ok(e) if e.need_rescan() => Msg::ChangesLost,
-                // Reads (inotify reports git's own) change nothing.
-                Ok(e) if matches!(e.kind, EventKind::Access(a) if a != AccessKind::Close(AccessMode::Write)) => return,
-                Ok(e) => Msg::Changed(e.paths),
-                Err(_) => Msg::ChangesLost,
-            };
-            let _ = tx.send(msg);
+        let started = watch::start(&self.root, move |seen| {
+            let _ = tx.send(match seen {
+                watch::Seen::Changed(paths) => Msg::Changed(paths),
+                watch::Seen::Lost => Msg::ChangesLost,
+                watch::Seen::Failed(e) => Msg::WatchFailed(e),
+            });
         });
-        match watcher {
-            Ok(w) => {
-                let (tx, rx) = mpsc::channel();
-                thread::spawn(move || keep_watching(w, rx));
-                self.watch_tx = Some(tx);
-            }
-            Err(e) => self.notice = Some(format!("Can't watch for changes ({e}), re-checking every {}s instead", self.interval.as_secs())),
+        match started {
+            Ok(tx) => self.watch_tx = Some(tx),
+            Err(e) => self.watch_failed(&e.to_string()),
         }
+    }
+
+    fn watch_failed(&mut self, e: &str) {
+        self.watch_tx = None;
+        self.notice = Some(format!("Can't watch for changes ({e}), re-checking every {}s instead", self.interval.as_secs()));
     }
 
     /// Marks the repo a changed file belongs to, for `refresh_if_due` to re-check.
@@ -1564,7 +1502,7 @@ impl App {
                 r.checking = false;
                 // The log is read when the index or a ref moved (or on a full scan): the tracked folders may have too.
                 if let (Some(tx), Some(_), Ok(_)) = (&self.watch_tx, &log, &status) {
-                    let _ = tx.send(WatchJob::Repo(path.clone()));
+                    let _ = tx.send(watch::Job::Repo(path.clone()));
                 }
                 let new_commits = matches!((&r.status, &status), (Some(Ok(old)), Ok(new)) if old.last_commit_ts != new.last_commit_ts || old.ahead != new.ahead || old.behind != new.behind);
                 if matches!((&r.status, &status), (Some(Ok(old)), Ok(new)) if old != new) {
@@ -1641,6 +1579,7 @@ impl App {
                 }
             }
             Msg::ChangesLost => self.changes_lost = true,
+            Msg::WatchFailed(e) => self.watch_failed(&e),
             Msg::AgentsTouched => self.agents_touched |= self.live,
             Msg::Agents(result) => {
                 self.agents_reading = false;

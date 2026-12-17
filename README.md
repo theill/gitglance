@@ -116,7 +116,7 @@ If the repo has changes and no summary yet, the AI summary starts on its own onc
 
 ## Live dashboard
 
-gitglance watches the folder for file changes and re-checks a repo as soon as something in it changes, so it uses no CPU while nothing does. It only watches what `git status` can see (folders with tracked files, and `.git`), never ignored folders like `node_modules` or `target`, so it starts at once even in a folder with hundreds of thousands of subfolders. A repo that keeps changing (a build, an agent at work) is re-checked at most every 5 seconds. It also runs `git fetch --all` on every repo every 5 minutes (the first fetch starts right after the opening scan). Changes made elsewhere, by you in an editor or by an agent in another session, show up without a key press:
+gitglance watches the folder for file changes and re-checks a repo as soon as something in it changes, so it uses no CPU while nothing does. Only what `git status` can see counts (folders with tracked files, and `.git`), never ignored folders like `node_modules` or `target`, so a build doesn't keep it busy and it starts at once even in a folder with hundreds of thousands of subfolders. A repo that keeps changing (a build, an agent at work) is re-checked at most every 5 seconds. It also runs `git fetch --all` on every repo every 5 minutes (the first fetch starts right after the opening scan). Changes made elsewhere, by you in an editor or by an agent in another session, show up without a key press:
 
 - New, changed or cleaned-up repos appear and disappear from the list, and repos cloned into the folder show up too.
 - Repos that changed get a `●` marker; the detail view says how long ago.
