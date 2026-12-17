@@ -1,5 +1,5 @@
 use crate::git::{self, Activity, Status};
-use crate::agents::{Session, State};
+use crate::agents::{Agent, Session, State};
 use crate::{ai, Action, App, BoardRow, Group, Modal, Period, Repo, SummaryState, View};
 use std::cmp::Reverse;
 use ratatui::prelude::*;
@@ -123,6 +123,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         View::Detail { .. } => detail(f, body, app),
         View::Diff { ref title, ref lines, scroll, .. } => diff(f, body, title, lines, scroll),
         View::Commits => commits(f, body, app),
+        View::Sessions => sessions(f, body, app),
     }
     modal(f, body, app);
     footer(f, foot, app);
@@ -180,6 +181,20 @@ fn modal(f: &mut Frame, area: Rect, app: &mut App) {
             (" Commit ", lines)
         }
         Modal::Help { .. } => return,
+        Modal::Message { to, text } => {
+            let (place, _) = app.session_place(to);
+            let mut lines = vec![
+                Line::from(vec![to.name.clone().yellow().bold(), format!("  {} · {place}", to.agent.name()).dark_gray()]),
+                Line::raw(""),
+            ];
+            let mut msg: Vec<Line> = text.split('\n').map(|l| Line::from(l.to_string())).collect();
+            if let Some(last) = msg.last_mut() {
+                last.push_span("▏".yellow());
+            }
+            lines.extend(msg);
+            lines.extend([Line::raw(""), Line::from(to.message_note().dark_gray())]);
+            (" Message ", lines)
+        }
         Modal::Confirm { title, question, path, action } => {
             let mut lines = vec![Line::raw("")];
             lines.extend(question.split('\n').map(|l| Line::from(l.to_string().bold())));
@@ -214,23 +229,24 @@ fn modal(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// Said before a Git operation that would pick up or change files an agent is still working on.
 fn agent_warning(r: &Repo) -> Option<Line<'static>> {
-    let names: Vec<&str> = r.agents_mid_task().map(|s| s.name.as_str()).collect();
-    let who = match names[..] {
+    let busy: Vec<&Session> = r.agents_mid_task().collect();
+    let who = match busy[..] {
         [] => return None,
-        [one] => format!("Claude is in the middle of a task here ({one})"),
-        _ => format!("{} Claude sessions are in the middle of a task here", names.len()),
+        [s] => format!("{} is in the middle of a task here ({})", s.agent.name(), s.name),
+        _ => format!("{} agents are in the middle of a task here", busy.len()),
     };
     Some(Line::from(format!("⚠ {who}, so files may be half-done").yellow().bold()))
 }
 
-/// What a session is up to: `◆ needs you`, `● working`, `○ idle 2h`.
+/// What a session is up to: `◆ Claude needs you`, `● Codex working`, `○ Claude idle 2h`.
 fn agent_state(s: &Session) -> Span<'static> {
+    let who = s.agent.name();
     match s.state {
-        State::Waiting => "◆ needs you".yellow().bold(),
-        State::Working => "● working".green(),
+        State::Waiting => format!("◆ {who} needs you").yellow().bold(),
+        State::Working => format!("● {who} working").green(),
         State::Idle => match s.active.map(ago) {
-            Some(a) if a != "now" => format!("○ idle {a}").dark_gray(),
-            _ => "○ idle".dark_gray(),
+            Some(a) if a != "now" => format!("○ {who} idle {a}").dark_gray(),
+            _ => format!("○ {who} idle").dark_gray(),
         },
     }
 }
@@ -288,6 +304,8 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
     }
     spans.push(match app.view {
         View::Commits => "   [recent commits]".dark_gray(),
+        View::Sessions => "   [agent sessions]".dark_gray(),
+        View::Diff { ref back, .. } if matches!(**back, View::Sessions) => "   [agent sessions]".dark_gray(),
         View::Diff { ref back, .. } if matches!(**back, View::Commits) => "   [recent commits]".dark_gray(),
         _ if app.show_all => "   [all repos]".dark_gray(),
         _ => "   [with changes]".dark_gray(),
@@ -330,7 +348,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("f / r", "fetch every repo / rescan"),
             ("w", "pause or resume the live refresh"),
             ("a", "repos with changes ↔ all repos"),
-            ("tab", "repos with recent commits, and what they are"),
+            ("tab", "agent sessions, then recent commits"),
             ("/", "filter by name"),
             ("x / I", "ignore or un-ignore / show ignored"),
             ("q  esc", "quit"),
@@ -341,7 +359,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("↑↓", "highlight a session, commit or file"),
             ("⏎", "open it: git show, or the file's diff"),
-            ("", "on a session: continue it in a new window"),
+            ("m", "send the highlighted session a message"),
             ("x", "discard the highlighted file's changes"),
             ("n / p", "next / previous repo"),
             ("s", "regenerate the AI summary"),
@@ -349,6 +367,19 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("U", "sync every repo"),
             ("A R t o", "agent, resume, shell, folder"),
             ("esc  ←", "back to the list"),
+        ],
+    ),
+    (
+        "Agent sessions",
+        &[
+            ("↑↓ j k", "move  (g/G top/bottom, PgUp/PgDn)"),
+            ("⏎", "open it in its app, or a copy in a terminal"),
+            ("m", "send it a short message"),
+            ("space", "read the latest exchange in full"),
+            ("→", "the repo it works in"),
+            ("/", "filter by title, agent or repo"),
+            ("t", "shell where it works"),
+            ("tab  esc", "recent commits / back to the repo list"),
         ],
     ),
     (
@@ -381,7 +412,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("●  •", "changed or new in the last minute / ten minutes"),
             ("S M ? U", "staged, modified, untracked, conflicts"),
             ("≡", "stashes"),
-            ("◆ ● ○", "Claude needs you / is working / is idle here"),
+            ("◆ ● ○", "an agent needs you / is working / is idle here"),
             ("⎇", "that session is in a worktree of the repo"),
             ("↑N ↓N", "commits to push / to pull; ↑ marks an unpushed commit"),
             ("✓", "in sync with its upstream"),
@@ -406,7 +437,7 @@ fn help(f: &mut Frame, area: Rect, scroll: u16) -> u16 {
     let (mut left, mut right) = (Vec::new(), Vec::new());
     // Two columns of about equal height: the repo list and recent commits keys left, the rest right.
     for (title, keys) in HELP {
-        let side = if two && !["Repo list", "Recent commits"].contains(title) { &mut right } else { &mut left };
+        let side = if two && !["Repo list", "Agent sessions", "Recent commits"].contains(title) { &mut right } else { &mut left };
         help_section(side, title, keys);
     }
     let width = if two { area.width.saturating_sub(4).min(124) } else { area.width.saturating_sub(2).min(72) };
@@ -456,6 +487,9 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
             ("alt+⏎", "newline"),
             ("esc", "cancel"),
         ],
+        _ if matches!(app.modal, Some(Modal::Message { .. })) => {
+            &[("⏎", "send"), ("alt+⏎", "newline"), ("ctrl+u", "clear"), ("esc", "cancel")]
+        }
         _ if matches!(app.modal, Some(Modal::Help { .. })) => &[("↑↓", "scroll"), ("any other key", "closes")],
         _ if app.modal.is_some() => &[("y/⏎", "yes"), ("n/esc", "cancel")],
         _ if app.filtering => &[("type", "filter"), ("⏎", "done"), ("esc", "clear")],
@@ -467,7 +501,17 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
             ("u", "pull"),
             ("U", "sync all"),
             ("d", "diff"),
-            ("A", "agent"),
+            ("tab", "sessions"),
+            ("?", "all keys"),
+            ("q", "quit"),
+        ],
+        View::Sessions => &[
+            ("⏎", "open"),
+            ("m", "message"),
+            ("space", "read"),
+            ("→", "its repo"),
+            ("/", "filter"),
+            ("tab", "commits"),
             ("?", "all keys"),
             ("q", "quit"),
         ],
@@ -606,7 +650,7 @@ fn summary_cell(r: &Repo, tick: usize) -> Line<'static> {
 }
 
 const COLUMNS: [&str; 8] = ["  REPO", "BRANCH", "STATE", "+/-", "SYNC", "AGE", "AGENT", "SUMMARY"];
-/// Left out of the list while no Claude session is in any listed repo.
+/// Left out of the list while no agent session is in any listed repo.
 const AGENT: usize = 6;
 
 /// One list row as plain lines (one per column in `COLUMNS`), so the list can size each column to its content.
@@ -924,6 +968,131 @@ fn commits(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), body);
 }
 
+/// Every agent session on the machine: the list, and beside it (or below, in a narrow terminal) the selected one.
+fn sessions(f: &mut Frame, area: Rect, app: &mut App) {
+    let Some((pos, selected)) = app.session_pos() else {
+        let msg = if app.filter.is_empty() { "No Claude, Codex or Antigravity sessions are open.".into() } else { format!("Nothing matches /{}", app.filter) };
+        let [_, mid, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        f.render_widget(Line::from(msg).centered(), mid);
+        return;
+    };
+    let side = area.width >= SIDE_BY_SIDE;
+    let [left, right] = if side {
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Fill(1)]).areas(area)
+    } else {
+        Layout::vertical([Constraint::Percentage(55), Constraint::Fill(1)]).areas(area)
+    };
+    let left = left.inner(Margin::new(1, 1));
+
+    let all = app.sessions();
+    let places: Vec<(String, Option<String>)> = all.iter().map(|s| app.session_place(s)).collect();
+    let place_w = places.iter().map(|(p, _)| Span::raw(p.as_str()).width()).max().unwrap_or(0).clamp(4, (left.width as usize / 3).max(8));
+    // A bar, a mark, the agent, the place and the age; the title gets the rest.
+    let title_w = (left.width as usize).saturating_sub(2 + 2 + 13 + place_w + 2 + 5).max(10);
+    let mut lines: Vec<Line> = Vec::new();
+    let (mut selected_line, mut group) = (0, None);
+    for (i, (s, (place, worktree))) in all.iter().zip(&places).enumerate() {
+        if group != Some(s.state) {
+            group = Some(s.state);
+            if i > 0 {
+                lines.push(Line::raw(""));
+            }
+            let n = all.iter().filter(|o| o.state == s.state).count();
+            lines.push(match s.state {
+                State::Waiting => format!("Needs you ({n})").yellow().bold().into(),
+                State::Working => format!("Working ({n})").green().bold().into(),
+                State::Idle => format!("Idle ({n})").dark_gray().bold().into(),
+            });
+        }
+        if i == pos {
+            selected_line = lines.len();
+        }
+        let mark = match s.state {
+            State::Waiting => "◆ ".yellow().bold(),
+            State::Working => "● ".green(),
+            State::Idle => "○ ".dark_gray(),
+        };
+        let title = match worktree {
+            Some(w) => format!("{}  ⎇ {w}", s.name),
+            None => s.name.clone(),
+        };
+        let pad = |t: String, w: usize| {
+            let t = fit(&t, w);
+            let fill = w.saturating_sub(Span::raw(t.as_str()).width());
+            t + &" ".repeat(fill)
+        };
+        let title = pad(title, title_w);
+        lines.push(item_line(
+            vec![
+                mark,
+                format!("{:<13}", s.agent.name()).cyan(),
+                if s.state == State::Idle { title.into() } else { title.bold() },
+                "  ".into(),
+                pad(place.clone(), place_w).dark_gray(),
+                format!("{:>5}", s.active.map(ago).unwrap_or_default()).dark_gray(),
+            ],
+            i == pos,
+        ));
+    }
+    let height = left.height as usize;
+    let mut scroll = app.session_scroll.min(lines.len().saturating_sub(height));
+    // The first row keeps its heading in view.
+    if selected_line <= scroll + 1 {
+        scroll = selected_line.saturating_sub(1);
+    } else if selected_line >= scroll + height {
+        scroll = selected_line + 1 - height;
+    }
+    f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), left);
+
+    let detail = session_lines(app, &selected);
+    let borders = if side { ratatui::widgets::Borders::LEFT } else { ratatui::widgets::Borders::TOP };
+    let block = Block::new().borders(borders).border_style(Style::new().dark_gray()).padding(Padding::new(2, 1, u16::from(side), 0));
+    f.render_widget(Paragraph::new(detail).wrap(Wrap { trim: false }).block(block), right);
+    app.session_scroll = scroll;
+}
+
+/// What there is to know about a session.
+fn session_lines(app: &App, s: &Session) -> Vec<Line<'static>> {
+    let mut state = vec![agent_state(s)];
+    if let (State::Waiting, Some(what)) = (s.state, &s.waiting_for) {
+        state.push(format!("  {what}").yellow());
+    }
+    let mut lines = vec![Line::from(s.name.clone().yellow().bold()), Line::from(state)];
+    let fact = |k: &str, v: String| Line::from(vec![format!("{k:<9}").dark_gray(), v.into()]);
+    let names: Vec<String> = s.places.iter().map(|p| crate::tilde(&p.checkout)).collect();
+    if !names.is_empty() {
+        lines.push(fact(if names.len() > 1 { "repos" } else { "repo" }, names.join(", ")));
+    }
+    if !s.places.iter().any(|p| s.cwd.canonicalize().is_ok_and(|c| c.starts_with(&p.checkout))) {
+        lines.push(fact("started", crate::tilde(&s.cwd)));
+    }
+    if s.app {
+        lines.push(fact("in", format!("the {} app", s.agent.name())));
+    }
+    let said = app.exchange.as_ref().filter(|(id, _)| *id == s.id).map(|(_, e)| e);
+    let mut part = |title: &str, text: &str| {
+        lines.extend([Line::raw(""), Line::from(format!("── {title}").cyan().bold())]);
+        lines.extend(text.lines().take(60).map(|l| Line::from(l.replace('\t', "    "))));
+    };
+    match said {
+        Some(e) if e.asked.is_some() || e.replied.is_some() => {
+            if let Some(t) = &e.asked {
+                // Enough to recognise it by, so the answer gets the room.
+                let short: String = t.chars().take(400).collect();
+                part("You asked", &if short.len() < t.len() { format!("{}…", short.trim_end()) } else { short });
+            }
+            match &e.replied {
+                Some(t) => part(if s.state == State::Idle { "It answered" } else { "Latest from it" }, t),
+                None if s.mid_task() => part("Latest from it", "Nothing yet."),
+                None => {}
+            }
+        }
+        _ if s.log.is_none() => part("Conversation", "Not kept in a readable way; open it to read along."),
+        _ => {}
+    }
+    lines
+}
+
 fn section(lines: &mut Vec<Line<'static>>, title: String, hint: &str) {
     lines.push(Line::raw(""));
     let hint = if hint.is_empty() { String::new() } else { format!("  ({hint})") };
@@ -1074,7 +1243,7 @@ fn detail_lines(r: &Repo, tick: usize, sel: Option<usize>) -> (Vec<Line<'static>
     }
 
     if !r.agents.is_empty() {
-        section(&mut lines, format!("Claude sessions ({})", r.agents.len()), "⏎ continues one in a new window");
+        section(&mut lines, format!("Agent sessions ({})", r.agents.len()), "⏎ opens one, m sends it a message");
         for a in &r.agents {
             let s = &a.session;
             let mut l = vec![agent_state(s), "  ".into(), s.name.clone().into()];
@@ -1084,8 +1253,11 @@ fn detail_lines(r: &Repo, tick: usize, sel: Option<usize>) -> (Vec<Line<'static>
             if let Some(w) = &a.worktree {
                 l.push(format!("  ⎇ {}", w.file_name().unwrap_or_default().to_string_lossy()).magenta());
             }
+            if s.agent == Agent::Antigravity && s.places.len() > 1 {
+                l.push(format!("  in a workspace of {} repos", s.places.len()).dark_gray());
+            }
             // It moved here by itself: `path` is canonical and the session's folder may not be.
-            if !s.cwd.canonicalize().is_ok_and(|c| c.starts_with(&r.path) || a.worktree.as_ref().is_some_and(|w| c.starts_with(w))) {
+            else if !s.cwd.canonicalize().is_ok_and(|c| c.starts_with(&r.path) || a.worktree.as_ref().is_some_and(|w| c.starts_with(w))) {
                 l.push(format!("  started in {}", crate::tilde(&s.cwd)).dark_gray());
             }
             let selected = sel == Some(items.len());

@@ -2,7 +2,7 @@
 
 A quick TUI that shows which repos in a folder have pending work: uncommitted files, unpushed commits, or a branch that is behind. Each one can get a short AI summary.
 
-It stays live: leave it open next to the sessions that are working in your repos, and it picks up their changes on its own, so a glance at the window tells you what still needs a commit, a push or a pull (see [Live dashboard](#live-dashboard)). It also shows which repos Claude Code is working in, and where it's waiting for you (see [Running sessions](#running-sessions)).
+It stays live: leave it open next to the sessions that are working in your repos, and it picks up their changes on its own, so a glance at the window tells you what still needs a commit, a push or a pull (see [Live dashboard](#live-dashboard)). It also shows which repos Claude Code, Codex and Antigravity are working in, and where Claude is waiting for you (see [Running sessions](#running-sessions)).
 
 ```bash
 cd ~/code && gitglance          # or: gitglance ~/code --depth 2 --summarize
@@ -58,7 +58,7 @@ gitglance --repo ~/code/api
 | `U` (Shift+U) | sync every non-ignored repo: fetch, then pull updates (fast-forward only) or push local commits |
 | `d` | everything pending: uncommitted diff, unpushed commits with patches, incoming commits |
 | `a` | toggle repos with changes ↔ all repos |
-| `tab` | the repos with recent commits and what they are, live (see [Recent commits](#recent-commits)) |
+| `tab` | every agent session on the machine (see [All sessions](#all-sessions)); again for the repos with recent commits and what they are, live (see [Recent commits](#recent-commits)) |
 | `/` | filter by name |
 | `x` | ignore this repo (adds it to `.gitglanceignore`); press `x` on an ignored repo to un-ignore it |
 | `I` | show or hide ignored repos |
@@ -68,7 +68,7 @@ gitglance --repo ~/code/api
 | `A` / `R` | start a Claude Code session in the repo / resume the last one there, in a new terminal window (see [Agent sessions](#agent-sessions)) |
 | `o` | open the repo folder in your file manager (Finder on macOS, `xdg-open` on Linux) |
 
-In the detail view, the Claude sessions at work in the repo come first (see [Running sessions](#running-sessions)). Commits you are behind on are listed under **Incoming** (hash, age and subject, up to 50; `d` shows them all). `↑↓` highlights a session, an incoming or unpushed commit or a changed file and `⏎` opens it: a commit as its full `git show`, a file as its diff (or its contents, if it's new). Esc goes back to the same spot. `n`/`p` jumps to the next or previous repo.
+In the detail view, the agent sessions at work in the repo come first (see [Running sessions](#running-sessions)). Commits you are behind on are listed under **Incoming** (hash, age and subject, up to 50; `d` shows them all). `↑↓` highlights a session, an incoming or unpushed commit or a changed file and `⏎` opens it: a commit as its full `git show`, a file as its diff (or its contents, if it's new). Esc goes back to the same spot. `n`/`p` jumps to the next or previous repo.
 
 `x` on a highlighted file discards its uncommitted changes, after a y/n confirmation: a tracked file goes back to its last commit (staged and unstaged edits alike, `git restore --source=HEAD --staged --worktree`), a new file or folder is deleted, and a submodule is checked out at the commit the repo records (`git submodule update`). It refuses when work could be lost: a submodule with changes inside it, or one on a commit no branch holds. Renamed files and merge conflicts are left for the terminal. If the file still shows as changed afterwards, it says so instead of reporting success.
 
@@ -90,7 +90,7 @@ If the repo has changes and no summary yet, the AI summary starts on its own onc
 
 ## Recent commits
 
-`tab` switches from the repo list to a board of the repos that got commits recently, and what those commits are. It's for keeping an eye on agents and teammates committing across several repos: leave it open, and new commits show up within seconds, with a `●` on the commit and its repo (bright for the first minute, dim `•` for ten).
+`tab` twice (or shift+tab) switches from the repo list to a board of the repos that got commits recently, and what those commits are. It's for keeping an eye on agents and teammates committing across several repos: leave it open, and new commits show up within seconds, with a `●` on the commit and its repo (bright for the first minute, dim `•` for ten).
 
 ```
  Last 24 hours   1h · today · [24h] · 7d      2 repos · 6 commits
@@ -124,7 +124,7 @@ gitglance watches the folder for file changes and re-checks a repo as soon as so
 - The terminal window title shows the count, like `3 pending · ↓1 · gitglance ~/code`, so you can see it from a tab or taskbar. The title is put back when gitglance quits.
 - Light and dark: gitglance asks the terminal for its background color, so the selected row suits either. Terminals that follow the system appearance are asked again every few seconds, so a switch shows up while it runs. Terminals that don't answer get `COLORFGBG` or, on macOS, the system appearance.
 
-Background re-checks are quiet: no spinners. When one finds new changes in a repo, the AI summarizes them once they have stayed the same for 10 seconds, so an agent that is still editing doesn't cause a call per re-check, and the row says "summarizing once the changes settle…" meanwhile. While a Claude session is working in the repo, it waits for that to stop first. A summary that comes back for changes that have moved on since is dropped, and the newer changes get their own once they settle. Summaries are cached by content, so a repo that goes back to a state it was in before costs nothing. `--no-auto-summary` turns this off. Repos that already had changes when gitglance started are summarized with `S` or `--summarize`.
+Background re-checks are quiet: no spinners. When one finds new changes in a repo, the AI summarizes them once they have stayed the same for 10 seconds, so an agent that is still editing doesn't cause a call per re-check, and the row says "summarizing once the changes settle…" meanwhile. While an agent session is working in the repo, it waits for that to stop first. A summary that comes back for changes that have moved on since is dropped, and the newer changes get their own once they settle. Summaries are cached by content, so a repo that goes back to a state it was in before costs nothing. `--no-auto-summary` turns this off. Repos that already had changes when gitglance started are summarized with `S` or `--summarize`.
 
 ```bash
 gitglance ~/code --interval 10 --fetch-every 15   # gentler on repos that keep changing
@@ -146,24 +146,58 @@ It opens in a new terminal window, so gitglance stays live next to it and shows 
 
 ### Running sessions
 
-The AGENT column shows the Claude Code sessions that are open right now, wherever they run (a terminal, the desktop app, an editor), on the repo they work in:
+The AGENT column shows the Claude Code, Codex and Antigravity sessions on the repo they work in, wherever they run (a terminal, a desktop app, an editor):
 
 | | |
 |---|---|
-| `◆ needs you` | it has stopped until you answer: a permission, a question |
-| `● working` | it's in the middle of a turn |
-| `○ idle 2h` | it's open with nothing to do, and was last active 2 hours ago |
+| `◆ Claude needs you` | it has stopped until you answer: a permission, a question (Claude only) |
+| `● Codex working` | it's in the middle of a turn |
+| `○ Claude idle 2h` | it has nothing to do, and was last active 2 hours ago |
 | `⎇` | it works in a worktree of the repo, not in this checkout |
 | `+1` | there is another session; the one that most needs you is shown |
 
-- A repo where a session is working or needs you is listed even if it has no changes. The header and the window title count the sessions that need you.
-- The column is only there when a listed repo has a session. Sessions outside the scanned folder aren't shown.
-- The details page lists a repo's sessions by name. `⏎` on one continues it in a new terminal window. A session can't be open in two places at once, so that is a copy with the conversation so far (`claude --resume <id> --fork-session`), and the original stays as it was. A background session is attached to instead (`claude attach`).
+- A repo where a session is working or needs you is listed even if it has no changes. The header counts the sessions that need you and the ones working, and the window title the ones that need you.
+- The column is only there when a listed repo has a session. [All sessions](#all-sessions) has the ones outside the scanned folder too, and the header counts those as well.
+- The details page lists a repo's sessions by name. `⏎` opens the highlighted one and `m` sends it a message (see below).
 - While a session is in the middle of a task in a checkout (working or waiting for you), the commit box, `x` and `u` say so, because its files may be half-done. `U` doesn't pull into that repo: it gets the `!` marker if it's behind. Pushing is never held back.
 
-The list comes from `claude agents --json`, so it needs a recent [Claude Code](https://claude.com/claude-code) on your `PATH`; without it, the column never shows. It's read again as soon as a session changes state, and every 30 seconds.
+What each agent makes possible:
 
-A session started in a folder of projects, like `~/code`, moves between repos. For those, gitglance looks at the end of the session's transcript (in `~/.claude/projects`) for the last repo it was in, so the row can be a little behind, and the details page says where it was started. It only looks at the folder names there, and none of it leaves your machine.
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| Shown | open sessions | open threads | conversations from the last 24 hours |
+| Needs you | yes | shows as working | shows as working or idle |
+| Which repo | the last one it was in | the last one its commands were about | every repo in its workspace |
+| Updates | within a second or so | within 3 seconds | within 3 seconds |
+| `⏎` | the session in the Claude app, or a copy if it runs in a terminal | the thread in the Codex app, or a copy if it runs in a terminal | brings the app to the front; `agy` conversations open in a new terminal window |
+| `m` | yes | yes | `agy` only; for the app your text is copied, to paste there |
+| Read from | `claude agents --json`, `~/.claude/projects` | `~/.codex` | `~/.gemini`, with the `sqlite3` command |
+
+- A copy has the conversation so far (`claude --resume <id> --fork-session`, `codex fork <id>`), since a session can't be open in two places at once. The original stays as it was. A Claude background session is attached to instead (`claude attach`).
+- A session started in a folder of projects, like `~/code`, moves between repos. gitglance looks at the end of the conversation for the folders it worked in, so the row can be a little behind, and the details page says where it was started. None of that leaves your machine.
+- A Codex or Antigravity session that has been silent for 30 minutes counts as idle, since one that was killed never says that it stopped.
+- Claude Code documents its command for this. The files of Codex and Antigravity aren't documented, so an update to either can make its sessions disappear here until gitglance is adapted. Nothing else depends on them.
+
+### All sessions
+
+`tab` in the repo list shows every session on the machine, whatever agent it belongs to and whatever folder it is in, so several in the same repo each have their own line. The ones that need you come first, then the ones working, then the idle ones, the latest first.
+
+Beside the list (below it, in a terminal narrower than 120 columns) is the selected session: its repo or worktree, where it runs, what you last asked it and the latest it answered. That is read from the conversation on your disk, for the selected session only. Antigravity doesn't keep its conversations in a readable way, so those show without it.
+
+| | |
+|---|---|
+| `⏎` | open the session (see the table above) |
+| `m` | send it a short message: type it, then `⏎` |
+| `space` | read the latest exchange in full |
+| `→` | the details of the repo it works in |
+| `/` | filter by title, agent or repo (`/codex`, `/api`) |
+| `t` | a shell where it works |
+
+How a message gets there:
+
+- **Claude Code:** the way Claude sessions write to each other. There is no command for that, so a one-off `claude -p` with Haiku passes it on, and can do nothing else. It takes about 6 seconds and a fraction of a cent. The session is told that the message comes from another session called gitglance, not from you: it can carry on or change course, but a message never approves anything or answers a question it is waiting on. Two sessions with the same name can't be told apart, so nothing is sent then.
+- **Codex:** `codex queue`. It's read when the current turn is done, or right away if the thread is idle.
+- **Antigravity:** `agy` runs it as the next turn of an idle conversation, in the background, where whatever needs your approval is refused. The app takes no messages from outside, so gitglance copies your text and brings the app to the front.
 
 ## Commit and push
 
@@ -181,7 +215,7 @@ A session started in a folder of projects, like `~/code`, moves between repos. F
 
 `↓N` in SYNC means the upstream has N commits you don't have yet, as of the last fetch (`f` fetches every repo).
 
-- **Only behind:** `u` fast-forwards right away (`git pull --ff-only --autostash`), with no question asked, since nothing can be lost. It asks only while a Claude session is in the middle of a task there.
+- **Only behind:** `u` fast-forwards right away (`git pull --ff-only --autostash`), with no question asked, since nothing can be lost. It asks only while an agent session is in the middle of a task there.
 - **Diverged** (`↑2 ↓1`): `u` asks, then rebases your local commits on top (`git pull --rebase --autostash`). Push afterwards with `P`. If the rebase hits a conflict, it's aborted automatically and nothing changes; the message tells you the command to run by hand.
 
 Uncommitted changes are stashed for the pull and restored afterwards.
@@ -194,7 +228,7 @@ Git operations never get refused for being busy. A commit, push, pull or discard
 
 The batch runs in the background, with progress in the header. Each repo fetches all remotes, then fast-forwards its current branch if it is behind its upstream, or pushes it if it is ahead. Only commits you've already made are pushed; uncommitted changes stay uncommitted. Branches without an upstream aren't published. Your live AI-summary settings still apply when repo status changes.
 
-Repos with diverged branches, conflicts, an unfinished Git operation, a missing upstream, local edits that would need to be stashed before pulling, or a Claude session in the middle of a task when there is something to pull, are left alone. Use `u` for a diverged branch, or commit/stash edits, then sync again. Repos with no remote, no commits, or detached HEAD are quietly skipped. A failure in one repo doesn't stop the rest.
+Repos with diverged branches, conflicts, an unfinished Git operation, a missing upstream, local edits that would need to be stashed before pulling, or an agent session in the middle of a task when there is something to pull, are left alone. Use `u` for a diverged branch, or commit/stash edits, then sync again. Repos with no remote, no commits, or detached HEAD are quietly skipped. A failure in one repo doesn't stop the rest.
 
 When the batch finishes you stay where you were, and the footer sums it up (e.g. `Synced 14 repos: 2 pulled (5 commits), 1 pushed (1 commit), 1 needs a look (marked !)`). Pulled and pushed repos simply refresh in the list. A repo that failed or couldn't be synced, including a rejected push, gets a red `!` in SYNC and the reason in SUMMARY, and stays listed even if it has no pending changes. The detail page shows the reason too. The marker clears on the next sync or after a successful commit, push or pull in that repo.
 

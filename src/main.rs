@@ -51,7 +51,9 @@ Press c to commit everything in a repo (Claude drafts the message) and push,
 P to push commits that are already made, or u to pull in commits you are behind on.
 Press U (shift+u) to sync every non-ignored repo: pull updates, or push commits already made.
 Press t for a shell in the selected repo; exit it to come back.
-Press tab for the repos with new commits in the last 24 hours (or hour, today, 7 days), live;
+Press tab for every agent session on this machine, whatever repo or folder it is in: what it
+is about, enter to open it, m to send it a short message.
+Press tab again for the repos with new commits in the last 24 hours (or hour, today, 7 days), live;
 enter shows a commit.
 
 Press A to start a Claude Code session in the selected repo, or R to resume the last
@@ -59,8 +61,8 @@ one there (claude --continue). It opens in a new terminal window (xdg-terminal-e
 $TERMINAL, or Terminal.app on macOS), so gitglance stays live next to it; without a
 desktop it runs right here. Set GITGLANCE_AGENT_CMD to start something other than claude.
 
-Running Claude Code sessions show on the repo they work in (from `claude agents --json`):
-working, idle, or needs you. Committing, pulling or discarding in a repo warns while one is
+Running Claude Code, Codex and Antigravity sessions show on the repo they work in:
+working, idle, or needs you (Claude only, the others don't record it). Committing, pulling or discarding in a repo warns while one is
 in the middle of a task there.
 
 AI summaries run `claude -p` (model from GITGLANCE_MODEL, default haiku) and are
@@ -121,7 +123,7 @@ pub struct Repo {
     pub sync_issue: Option<String>,
     /// The newest commits on any branch, for the recent-commits view; `None` until a scan could read them.
     pub log: Option<Vec<git::LogCommit>>,
-    /// The Claude sessions at work in this repo, the ones that need you first.
+    /// The agent sessions at work in this repo, the ones that need you first.
     pub agents: Vec<RepoAgent>,
 }
 
@@ -213,10 +215,14 @@ enum Msg {
     ChangesLost,
     /// The watcher stopped, so nothing reports changes anymore.
     WatchFailed(String),
-    /// The running Claude sessions.
-    Agents(Result<Vec<agents::Session>, String>),
+    /// The running sessions: Claude's, or those of the agents read from files.
+    Agents { claude: bool, sessions: Vec<agents::Session>, failed: Option<String> },
     /// A Claude session started, stopped or changed state.
     AgentsTouched,
+    /// What was last said in a session.
+    Exchange { id: String, exchange: agents::Exchange },
+    /// A message was sent to a session, or wasn't.
+    Sent { name: String, result: Result<String, String> },
 }
 
 /// A Git write to run off the UI thread; it answers with the line for the notice.
@@ -224,7 +230,7 @@ type GitOp = Box<dyn FnOnce(&Path) -> Result<String, String> + Send>;
 
 /// What can be selected and opened on the detail page, in display order.
 pub enum Item {
-    /// A Claude session, by its id.
+    /// An agent's session, by its id.
     Session(String),
     Commit(String),
     File(git::FileChange),
@@ -255,6 +261,8 @@ pub enum Modal {
     Confirm { path: PathBuf, title: &'static str, question: String, action: Action },
     /// Every key, opened with `?`.
     Help { scroll: u16 },
+    /// A message being written to a session.
+    Message { to: Box<agents::Session>, text: String },
 }
 
 #[derive(Clone)]
@@ -273,6 +281,8 @@ pub enum View {
     Diff { title: String, lines: Vec<String>, scroll: u16, back: Box<View> },
     /// The newest commits across every repo, newest first (see `App::feed`).
     Commits,
+    /// Every agent session on the machine, whatever folder it is in.
+    Sessions,
 }
 
 impl View {
@@ -406,6 +416,19 @@ impl SyncProgress {
     }
 }
 
+/// The sessions from one source, and how reading them goes.
+#[derive(Default)]
+struct Reading {
+    sessions: Vec<agents::Session>,
+    /// When they were last asked for.
+    checked: Option<Instant>,
+    running: bool,
+    /// Something changed since.
+    touched: bool,
+    /// They couldn't be read, which is said once.
+    failed: bool,
+}
+
 pub struct App {
     pub root: PathBuf,
     pub root_display: String,
@@ -456,6 +479,13 @@ pub struct App {
     watch_tx: Option<mpsc::Sender<watch::Job>>,
     /// A linked worktree's git folders, so a commit made there re-checks the worktree as well.
     git_dirs: Vec<(PathBuf, PathBuf)>,
+    /// The sessions page: the selected session (with the row as a fallback) and its first visible line.
+    session_sel: Option<String>,
+    last_session_pos: usize,
+    pub session_scroll: usize,
+    /// What was last said in the selected session, and for which session at what activity it was read.
+    pub exchange: Option<(String, agents::Exchange)>,
+    exchange_for: Option<(String, Option<i64>)>,
     /// Something changed outside the known repos (a clone, a deleted folder, the ignore file); when it first did.
     rediscover_at: Option<Instant>,
     /// The watcher dropped events, so the next refresh re-checks everything.
@@ -463,14 +493,11 @@ pub struct App {
     /// A command to hand the terminal to, in a repo (an empty command means `$SHELL`). The run loop does it,
     /// since it owns the terminal.
     handoff: Option<(PathBuf, Vec<String>)>,
-    /// The running Claude sessions, in any folder; `Repo::agents` has the ones that belong to a repo.
-    sessions: Vec<agents::Session>,
-    /// When the sessions were last asked for; they are being read while `agents_reading`.
-    agents_checked: Option<Instant>,
-    agents_reading: bool,
-    /// Something changed since, as the watcher on Claude's session folder reported it.
-    agents_touched: bool,
-    agents_failed: bool,
+    /// The running sessions in any folder, Claude's and the other agents'; `Repo::agents` has a repo's own.
+    claude: Reading,
+    local: Reading,
+    agent_files: Arc<Mutex<agents::Local>>,
+    has_claude: bool,
     /// Kept alive for its events; `None` without Claude or its session folder.
     agents_watcher: Option<notify::RecommendedWatcher>,
     /// Summarize a repo's changes once it has been open on the detail page for `LINGER`.
@@ -546,14 +573,18 @@ impl App {
             last_fetch: None,
             watch_tx: None,
             git_dirs: Vec::new(),
+            session_sel: None,
+            last_session_pos: 0,
+            session_scroll: 0,
+            exchange: None,
+            exchange_for: None,
             rediscover_at: None,
             changes_lost: false,
             handoff: None,
-            sessions: Vec::new(),
-            agents_checked: None,
-            agents_reading: false,
-            agents_touched: false,
-            agents_failed: false,
+            claude: Reading::default(),
+            local: Reading::default(),
+            agent_files: Arc::default(),
+            has_claude: false,
             agents_watcher: None,
             auto_summary,
             opened: None,
@@ -759,7 +790,8 @@ impl App {
         if fetch {
             self.last_fetch = Some(Instant::now());
         }
-        self.agents_touched |= !quiet;
+        self.claude.touched |= !quiet;
+        self.local.touched |= !quiet;
         self.reload_repos();
         let paths: Vec<PathBuf> = self
             .repos
@@ -813,29 +845,38 @@ impl App {
                 let _ = tx.send(Msg::AgentsTouched);
             }
         });
-        self.agents_watcher = watcher.ok().and_then(|mut w| w.watch(&agents::watch_dir(), RecursiveMode::NonRecursive).ok().map(|_| w));
+        self.agents_watcher = watcher.ok().and_then(|mut w| w.watch(&agents::claude::watch_dir(), RecursiveMode::NonRecursive).ok().map(|_| w));
     }
 
-    /// Reads the Claude sessions again when one changed, and now and then regardless: a session that crashed, or that
-    /// moved to another repo while it works, changes nothing in the watched folder.
+    /// Reads the sessions again. Claude's when one changed, and now and then regardless: a session that crashed, or that
+    /// moved to another repo while it works, changes nothing in the watched folder. The other agents' files say
+    /// nothing until they are looked at, which is cheap while they stay the same.
     fn refresh_agents(&mut self) {
         const GAP: Duration = Duration::from_secs(1);
-        let every = Duration::from_secs(if self.agents_watcher.is_some() { 30 } else { 10 });
-        let due = match self.agents_checked {
+        // Paused, only a rescan you ask for reads them.
+        let due = |r: &Reading, every: u64| match r.checked {
             None => true,
-            // Paused, only a rescan you ask for reads them.
-            Some(t) => (self.agents_touched && t.elapsed() >= GAP) || (self.live && t.elapsed() >= every),
+            Some(t) => !r.running && ((r.touched && t.elapsed() >= GAP) || (self.live && t.elapsed() >= Duration::from_secs(every))),
         };
-        if !due || self.agents_reading {
-            return;
+        let claude = self.has_claude && due(&self.claude, if self.agents_watcher.is_some() { 30 } else { 10 });
+        let local = due(&self.local, 3);
+        let start = |r: &mut Reading| *r = Reading { checked: Some(Instant::now()), running: true, touched: false, ..std::mem::take(r) };
+        if claude {
+            start(&mut self.claude);
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let (sessions, failed) = agents::claude::list().map_or_else(|e| (Vec::new(), Some(e)), |s| (s, None));
+                let _ = tx.send(Msg::Agents { claude: true, sessions, failed });
+            });
         }
-        self.agents_reading = true;
-        self.agents_touched = false;
-        self.agents_checked = Some(Instant::now());
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(Msg::Agents(agents::list()));
-        });
+        if local {
+            start(&mut self.local);
+            let (tx, files) = (self.tx.clone(), self.agent_files.clone());
+            thread::spawn(move || {
+                let (sessions, failed) = files.lock().unwrap().list();
+                let _ = tx.send(Msg::Agents { claude: false, sessions, failed });
+            });
+        }
     }
 
     /// Hands each repo the sessions at work in it. The highlight on an open details page stays on what it was on.
@@ -849,7 +890,7 @@ impl App {
         for r in &mut self.repos {
             r.agents.clear();
         }
-        for s in &self.sessions {
+        for s in self.claude.sessions.iter().chain(&self.local.sessions) {
             for p in &s.places {
                 let Some((path, here)) = agents::owner(paths.iter().map(PathBuf::as_path), p) else { continue };
                 let Some(r) = self.repos.iter_mut().find(|r| r.path == path) else { continue };
@@ -873,13 +914,14 @@ impl App {
         }
     }
 
-    /// How many sessions in the listed repos are waiting for you, and how many are working.
+    /// How many sessions are waiting for you, and how many are working: all of them, or with `--repo` the repo's.
     pub fn agent_counts(&self) -> (usize, usize) {
-        let mut seen = HashMap::new();
-        for a in self.repos.iter().filter(|r| !r.ignored).flat_map(|r| &r.agents) {
-            seen.insert(a.session.id.as_str(), a.session.state);
-        }
-        let count = |state| seen.values().filter(|&&s| s == state).count();
+        let states: Vec<agents::State> = if self.single {
+            self.repos.iter().flat_map(|r| &r.agents).map(|a| a.session.state).collect()
+        } else {
+            self.claude.sessions.iter().chain(&self.local.sessions).map(|s| s.state).collect()
+        };
+        let count = |state| states.iter().filter(|&&s| s == state).count();
         (count(agents::State::Waiting), count(agents::State::Working))
     }
 
@@ -1046,7 +1088,7 @@ impl App {
         }
     }
 
-    /// Summarizes changes the live refresh found once they have stayed the same for `SETTLE` and no Claude session is
+    /// Summarizes changes the live refresh found once they have stayed the same for `SETTLE` and no agent is
     /// working on them, so an agent that is still editing doesn't cause a call per re-check. A failed summary is not retried until the changes move again.
     fn summarize_settled(&mut self) {
         const SETTLE: Duration = Duration::from_secs(10);
@@ -1375,6 +1417,17 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => self.modal = None,
                 _ => {}
             },
+            Some(Modal::Message { text, .. }) => match k.code {
+                KeyCode::Esc => self.modal = None,
+                KeyCode::Enter if k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => text.push('\n'),
+                KeyCode::Enter => self.send_message(),
+                KeyCode::Char('u') if ctrl => text.clear(),
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(c) if !ctrl => text.push(c),
+                _ => {}
+            },
             Some(Modal::Help { scroll }) => {
                 // The help screen clamps the scroll when it draws, so it never runs past the end.
                 let mut by = |d: i32| *scroll = (*scroll as i32 + d).max(0) as u16;
@@ -1580,16 +1633,21 @@ impl App {
             }
             Msg::ChangesLost => self.changes_lost = true,
             Msg::WatchFailed(e) => self.watch_failed(&e),
-            Msg::AgentsTouched => self.agents_touched |= self.live,
-            Msg::Agents(result) => {
-                self.agents_reading = false;
-                // A failed read leaves none rather than old ones, which could say "working" forever. Said once.
-                self.sessions = result.unwrap_or_else(|e| {
-                    if !std::mem::replace(&mut self.agents_failed, true) {
-                        self.notice = Some(format!("Can't list Claude sessions: {e}"));
+            Msg::Exchange { id, exchange } => self.exchange = Some((id, exchange)),
+            Msg::Sent { name, result } => {
+                self.notice = Some(result.map_or_else(|e| format!("Not sent to \"{name}\": {e}"), |done| format!("{done} ✓")));
+            }
+            Msg::AgentsTouched => self.claude.touched |= self.live,
+            Msg::Agents { claude, sessions, failed } => {
+                let (reading, whose) = if claude { (&mut self.claude, "Claude") } else { (&mut self.local, "Antigravity") };
+                reading.running = false;
+                // A failed read leaves none rather than old ones, which could say "working" forever.
+                reading.sessions = sessions;
+                if let Some(e) = failed {
+                    if !std::mem::replace(&mut reading.failed, true) {
+                        self.notice = Some(format!("Can't list {whose} sessions: {e}"));
                     }
-                    Vec::new()
-                });
+                }
                 self.assign_agents();
             }
             Msg::Activity { path, result } => {
@@ -1671,7 +1729,10 @@ impl App {
         let r = &self.repos[i];
         let Some(Ok(s)) = &r.status else { return };
         let (title, text) = match &item {
-            Item::Session(id) => return self.open_session(i, id),
+            Item::Session(id) => {
+                let s = r.agents.iter().find(|a| a.session.id == *id).map(|a| a.session.clone());
+                return s.iter().for_each(|s| self.open_session(s));
+            }
             Item::Commit(hash) => (format!("{} · {hash}", r.name), git::show(&r.path, hash)),
             Item::File(f) => (format!("{} · {}", r.name, f.path), git::file_diff(&r.path, s.initial, f)),
         };
@@ -1713,26 +1774,172 @@ impl App {
         });
     }
 
-    /// Continues a running session in a new terminal window. One that runs in a terminal or an app can't be in two
-    /// places at once, so that is a copy with the conversation so far; a background one is simply attached to.
-    fn open_session(&mut self, i: usize, id: &str) {
-        let Some(s) = self.repos[i].agents.iter().map(|a| &a.session).find(|s| s.id == id) else { return };
-        let (args, done) = match &s.attach {
-            Some(short) => (vec!["attach", short], format!("Attached to \"{}\" in a new window", s.name)),
-            None => (
-                vec!["--resume", id, "--fork-session"],
-                format!("Opened a copy of \"{}\" in a new window; the original is still open where it was", s.name),
-            ),
-        };
-        let cmd: Vec<String> = std::iter::once("claude").chain(args).map(String::from).collect();
-        // Claude looks a conversation up by the folder it was started in.
-        self.notice = Some(match launch_in_window(&s.cwd, &format!("{} · agent", s.name), &cmd) {
-            Ok(true) => done,
-            Ok(false) => {
-                self.handoff = Some((s.cwd.clone(), cmd));
-                return;
+    /// Every session on the machine that the filter lets through, the ones that need you first.
+    pub fn sessions(&self) -> Vec<&agents::Session> {
+        let f = self.filter.to_lowercase();
+        let mut v: Vec<&agents::Session> = self
+            .claude
+            .sessions
+            .iter()
+            .chain(&self.local.sessions)
+            .filter(|s| {
+                f.is_empty() || [&s.name, s.agent.name(), &self.session_place(s).0].iter().any(|t| t.to_lowercase().contains(&f))
+            })
+            .collect();
+        v.sort_by_key(|s| (s.state, Reverse(s.active)));
+        v
+    }
+
+    /// Where a session works, as short as it can be said (the repo's name in the list, or else the folder), and the
+    /// worktree if it's in one.
+    pub fn session_place(&self, s: &agents::Session) -> (String, Option<String>) {
+        // A path's end says the most: `…/scratch-2026-12-17`.
+        let short = |path: &Path| {
+            let shown = if path == self.root { self.root_display.clone() } else { tilde(path) };
+            match path.file_name() {
+                Some(end) if shown.chars().count() > 30 => format!("…/{}", end.to_string_lossy()),
+                _ => shown,
             }
-            Err(e) => format!("Could not open a terminal window: {e}"),
+        };
+        let Some(p) = s.places.first() else { return (short(&s.cwd), None) };
+        let name = |path: &Path| self.repos.iter().find(|r| r.path == path).map_or_else(|| short(path), |r| r.name.clone());
+        let mut place = name(&p.repo);
+        // Antigravity doesn't say which of its workspace's repos it's in.
+        if s.agent == agents::Agent::Antigravity && s.places.len() > 1 {
+            place.push_str(&format!(" +{}", s.places.len() - 1));
+        }
+        let worktree = (p.checkout != p.repo).then(|| p.checkout.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        (place, worktree)
+    }
+
+    /// The selection follows the session, not the row: rows move whenever one starts or stops working.
+    pub fn session_pos(&mut self) -> Option<(usize, agents::Session)> {
+        let all = self.sessions();
+        let at = self.session_sel.as_ref().and_then(|id| all.iter().position(|s| s.id == *id));
+        let pos = at.unwrap_or(self.last_session_pos.min(all.len().saturating_sub(1)));
+        let s = (*all.get(pos)?).clone();
+        self.last_session_pos = pos;
+        Some((pos, s))
+    }
+
+    fn move_session(&mut self, delta: isize) {
+        let Some((pos, _)) = self.session_pos() else { return };
+        let all = self.sessions();
+        let to = (pos as isize + delta).clamp(0, all.len() as isize - 1) as usize;
+        let id = all[to].id.clone();
+        self.session_sel = Some(id);
+    }
+
+    /// Reads what was last said in the selected session, again when something happened in it.
+    fn load_exchange(&mut self) {
+        if !matches!(self.view, View::Sessions) {
+            return;
+        }
+        let Some((_, s)) = self.session_pos() else { return };
+        // Whatever is selected first stays selected, even when another session moves to the top.
+        self.session_sel.get_or_insert_with(|| s.id.clone());
+        let want = (s.id.clone(), s.active);
+        if self.exchange_for.as_ref() == Some(&want) {
+            return;
+        }
+        self.exchange_for = Some(want);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let exchange = s.exchange();
+            let _ = tx.send(Msg::Exchange { id: s.id, exchange });
+        });
+    }
+
+    /// The page with every session.
+    fn sessions_key(&mut self, k: KeyEvent) -> bool {
+        let selected = self.session_pos().map(|(_, s)| s);
+        match (k.code, selected) {
+            (KeyCode::Char('q'), _) => return true,
+            (KeyCode::Esc, _) if !self.filter.is_empty() => self.filter.clear(),
+            (KeyCode::Esc | KeyCode::BackTab, _) => self.view = View::List,
+            (KeyCode::Tab, _) => self.view = View::Commits,
+            (KeyCode::Down | KeyCode::Char('j'), _) => self.move_session(1),
+            (KeyCode::Up | KeyCode::Char('k'), _) => self.move_session(-1),
+            (KeyCode::PageDown, _) => self.move_session(10),
+            (KeyCode::PageUp, _) => self.move_session(-10),
+            (KeyCode::Home | KeyCode::Char('g'), _) => self.move_session(-1_000_000),
+            (KeyCode::End | KeyCode::Char('G'), _) => self.move_session(1_000_000),
+            (KeyCode::Char('/'), _) => self.filtering = true,
+            (KeyCode::Char('r'), _) => self.rescan(false, false),
+            (KeyCode::Char('w'), _) => self.toggle_live(),
+            (KeyCode::Enter, Some(s)) => self.open_session(&s),
+            (KeyCode::Char('m'), Some(s)) => self.modal = Some(Modal::Message { to: Box::new(s), text: String::new() }),
+            (KeyCode::Char('t'), Some(s)) => self.handoff = Some((s.places.first().map_or(s.cwd, |p| p.checkout.clone()), Vec::new())),
+            // The latest exchange in full, when it doesn't fit beside the list.
+            (KeyCode::Char(' '), Some(s)) => {
+                let Some((_, e)) = self.exchange.as_ref().filter(|(id, _)| *id == s.id) else { return false };
+                let part = |title: &str, t: &Option<String>| t.as_ref().map(|t| format!("### {title}\n\n{t}\n\n"));
+                let text = [part("You", &e.asked), part(s.agent.name(), &e.replied)].into_iter().flatten().collect::<String>();
+                if text.is_empty() {
+                    self.notice = Some("Nothing readable was said in it yet".into());
+                } else {
+                    self.show_text(s.name, text);
+                }
+            }
+            // The repo it works in, with its changes.
+            (KeyCode::Right | KeyCode::Char('l'), Some(s)) => {
+                let repo = s.places.iter().find_map(|p| agents::owner(self.repos.iter().map(|r| r.path.as_path()), p)).map(|(p, _)| p.to_path_buf());
+                match repo.and_then(|p| self.repo_idx(&p)) {
+                    Some(i) => self.open_detail(i),
+                    None => self.notice = Some(format!("It doesn't work in a repo below {}", self.root_display)),
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn send_message(&mut self) {
+        let Some(Modal::Message { to, text }) = &self.modal else { return };
+        let (to, text) = (to.clone(), text.trim().to_string());
+        if text.is_empty() {
+            self.notice = Some("Write a message first".into());
+            return;
+        }
+        self.modal = None;
+        if !to.takes_messages() {
+            self.notice = Some(match copy(&text) {
+                Ok(()) => {
+                    self.open_session(&to);
+                    format!("Copied your message; paste it into \"{}\" in Antigravity", to.name)
+                }
+                Err(e) => format!("Antigravity's app takes no messages, and copying yours failed: {e}"),
+            });
+            return;
+        }
+        self.notice = Some(format!("Sending to \"{}\"…", to.name));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = to.send(&text);
+            let _ = tx.send(Msg::Sent { name: to.name, result });
+        });
+    }
+
+    /// Goes on with a running session, in its own app or in a new terminal window (see `Session::open`).
+    fn open_session(&mut self, s: &agents::Session) {
+        use agents::Open;
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        self.notice = Some(match s.open() {
+            Open::Window(cmd, _) if !on_path(&cmd[0]) => format!("{} is not on your PATH", cmd[0]),
+            // The agents look a conversation up by the folder it was started in.
+            Open::Window(cmd, done) => match launch_in_window(&s.cwd, &format!("{} · agent", s.name), &cmd) {
+                Ok(true) => done,
+                Ok(false) => {
+                    self.handoff = Some((s.cwd.clone(), cmd));
+                    return;
+                }
+                Err(e) => format!("Could not open a terminal window: {e}"),
+            },
+            Open::Link(url, done) => start(opener, &[&url]).map_or_else(|e| format!("Could not open {url}: {e}"), |_| done),
+            Open::Antigravity(done) if cfg!(target_os = "macos") => {
+                start(opener, &["-b", "com.google.antigravity"]).map_or_else(|e| format!("Could not open Antigravity: {e}"), |_| done)
+            }
+            Open::Antigravity(note) | Open::No(note) => note,
         });
     }
 
@@ -1768,6 +1975,8 @@ impl App {
                 KeyCode::Backspace => {
                     self.filter.pop();
                 }
+                KeyCode::Down if matches!(self.view, View::Sessions) => self.move_session(1),
+                KeyCode::Up if matches!(self.view, View::Sessions) => self.move_session(-1),
                 KeyCode::Down if matches!(self.view, View::Commits) => self.move_board(1),
                 KeyCode::Up if matches!(self.view, View::Commits) => self.move_board(-1),
                 KeyCode::Down => self.move_sel(1),
@@ -1790,6 +1999,7 @@ impl App {
             View::Detail { .. } => self.detail_key(k),
             View::Diff { .. } => self.diff_key(k),
             View::Commits => self.commits_key(k),
+            View::Sessions => self.sessions_key(k),
         };
         // One repo has no list to go back to: whatever leads there lands on its details again.
         if self.single && matches!(self.view, View::List) && !self.repos.is_empty() {
@@ -1875,7 +2085,8 @@ impl App {
                 });
             }
             KeyCode::Char('/') => self.filtering = true,
-            KeyCode::Tab | KeyCode::BackTab => self.view = View::Commits,
+            KeyCode::Tab => self.view = View::Sessions,
+            KeyCode::BackTab => self.view = View::Commits,
             _ => {}
         }
         false
@@ -1886,7 +2097,8 @@ impl App {
         match k.code {
             KeyCode::Char('q') => return true,
             KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
-            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => self.view = View::List,
+            KeyCode::Esc | KeyCode::Tab => self.view = View::List,
+            KeyCode::BackTab => self.view = View::Sessions,
             KeyCode::Down | KeyCode::Char('j') => self.move_board(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_board(-1),
             KeyCode::PageDown => self.move_board(10),
@@ -1999,6 +2211,17 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.handoff = Some((path, Vec::new())),
+            KeyCode::Char('m') => {
+                let picked = sel.and_then(|s| items.into_iter().nth(s));
+                let agents = self.repo_idx(&path).map(|i| &self.repos[i].agents);
+                match (picked, agents) {
+                    (Some(Item::Session(id)), Some(agents)) => {
+                        let to = agents.iter().find(|a| a.session.id == id).map(|a| a.session.clone());
+                        self.modal = to.map(|s| Modal::Message { to: Box::new(s), text: String::new() });
+                    }
+                    _ => self.notice = Some("Highlight a session (↑↓) to send it a message".into()),
+                }
+            }
             KeyCode::Char('A') | KeyCode::Char('R') => {
                 if let Some(i) = self.repo_idx(&path) {
                     self.open_agent(i, k.code == KeyCode::Char('R'));
@@ -2056,6 +2279,34 @@ fn on_path(prog: &str) -> bool {
         return Path::new(prog).is_file();
     }
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
+}
+
+/// Puts text on the clipboard.
+fn copy(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let (prog, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("pbcopy", &[])
+    } else if on_path("wl-copy") {
+        ("wl-copy", &[])
+    } else {
+        ("xclip", &["-selection", "clipboard"])
+    };
+    let mut child = Command::new(prog).args(args).stdin(Stdio::piped()).spawn().map_err(|e| format!("{prog}: {e}"))?;
+    let written = child.stdin.take().map_or(Ok(()), |mut i| i.write_all(text.as_bytes()));
+    written.and_then(|_| child.wait()).map_err(|e| e.to_string()).map(|_| ())
+}
+
+/// Starts a program and leaves it to itself.
+fn start(prog: &str, args: &[&str]) -> Result<(), String> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Runs `cmd` in a new terminal window in `dir`, detached so it outlives gitglance. `Ok(false)` means there is no
@@ -2129,8 +2380,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
     let mut changed = true;
     let mut drawn = Instant::now();
     let mut themed = Instant::now();
-    let agents = on_path("claude");
-    if agents {
+    app.has_claude = on_path("claude");
+    if app.has_claude {
         app.watch_agents();
     }
     loop {
@@ -2150,9 +2401,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
             changed |= theme::recheck();
         }
         app.refresh_if_due();
-        if agents {
-            app.refresh_agents();
-        }
+        app.refresh_agents();
+        app.load_exchange();
         app.summarize_if_lingering();
         app.summarize_settled();
         let t = app.window_title();
@@ -2387,6 +2637,8 @@ mod tests {
         assert_eq!(names(&app), ["[alpha]", "alpha five", "alpha four", "alpha three", "+1", "[beta]", "beta two"]);
         let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         key(&mut app, KeyCode::Tab);
+        assert!(matches!(app.view, View::Sessions));
+        key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::Char('4'));
         assert_eq!(names(&app)[..5], ["[alpha]", "alpha five", "alpha four", "alpha three", "+2"]);
         for _ in 0..3 {
@@ -2516,9 +2768,17 @@ mod tests {
         assert!(!path.join("b.txt").exists());
     }
 
+    fn listed(sessions: Vec<agents::Session>) -> Msg {
+        Msg::Agents { claude: true, sessions, failed: None }
+    }
+
     fn session(id: &str, state: agents::State, checkout: &Path, repo: &Path) -> agents::Session {
         agents::Session {
+            agent: agents::Agent::Claude,
             id: id.into(),
+            app: false,
+            link: None,
+            log: None,
             attach: None,
             name: format!("Task {id}"),
             state,
@@ -2549,26 +2809,26 @@ mod tests {
         assert!(!screen(&mut app).iter().any(|l| l.contains("AGENT")), "no column without sessions");
         assert!(row(&mut app, "clean").is_empty());
 
-        app.handle(Msg::Agents(Ok(vec![
+        app.handle(listed(vec![
             session("idle", Idle, &dirty, &dirty),
             session("busy", Working, &dirty, &dirty),
             session("asks", Waiting, &wt, &clean),
             session("gone", Working, Path::new("/nowhere"), Path::new("/nowhere")),
-        ])));
+        ]));
         let shown = screen(&mut app);
         assert!(shown.iter().any(|l| l.contains("AGENT")), "{shown:#?}");
-        assert!(shown[0].contains("◆ 1 needs you") && shown[0].contains("● 1 working"), "{}", shown[0]);
+        assert!(shown[0].contains("◆ 1 needs you") && shown[0].contains("● 2 working"), "{}", shown[0]);
         assert!(app.window_title().starts_with("◆ 1 needs you · 1 pending"), "{}", app.window_title());
-        assert!(row(&mut app, "dirty").contains("● working +1"));
+        assert!(row(&mut app, "dirty").contains("● Claude working +1"));
         // A clean repo is listed while an agent is at it, and a worktree is told apart from the checkout.
-        assert!(row(&mut app, "clean").contains("◆ needs you ⎇"));
+        assert!(row(&mut app, "clean").contains("◆ Claude needs you ⎇"));
         assert!(row(&mut app, "other").is_empty());
 
         let i = app.repo_idx(&dirty).unwrap();
         assert_eq!(app.repos[app.repo_idx(&clean).unwrap()].agents_mid_task().count(), 0, "the worktree's files are its own");
         app.open_detail(i);
         let shown = screen(&mut app).join("\n");
-        assert!(shown.contains("Claude sessions (2)") && shown.contains("○ idle 2h  Task idle"), "{shown}");
+        assert!(shown.contains("Agent sessions (2)") && shown.contains("○ Claude idle 2h  Task idle"), "{shown}");
         let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         // Past the two sessions and a.txt, to b.txt.
         for _ in 0..4 {
@@ -2579,23 +2839,96 @@ mod tests {
             shown.iter().find(|l| l.contains('▌')).cloned().unwrap_or_default()
         };
         assert!(highlighted(&mut app).contains("b.txt"));
-        app.handle(Msg::Agents(Ok(vec![session("idle", Idle, &dirty, &dirty)])));
+        app.handle(listed(vec![session("idle", Idle, &dirty, &dirty)]));
         assert!(highlighted(&mut app).contains("b.txt"), "a session that ended doesn't move the highlight to another file");
         // On a session, it follows that session, also behind another page.
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Up);
         assert!(highlighted(&mut app).contains("Task idle"));
         key(&mut app, KeyCode::Char('d'));
-        app.handle(Msg::Agents(Ok(vec![session("idle", Idle, &dirty, &dirty), session("busy", Working, &dirty, &dirty)])));
+        app.handle(listed(vec![session("idle", Idle, &dirty, &dirty), session("busy", Working, &dirty, &dirty)]));
         key(&mut app, KeyCode::Esc);
         assert!(highlighted(&mut app).contains("Task idle"));
         // x is for files.
         key(&mut app, KeyCode::Char('x'));
         assert!(app.modal.is_none());
         // Without an answer there are no sessions, rather than old ones.
-        app.handle(Msg::Agents(Err("too old".into())));
+        app.handle(Msg::Agents { claude: true, sessions: vec![], failed: Some("too old".into()) });
         assert!(app.notice.as_deref().unwrap().contains("too old"));
         assert!(app.repos.iter().all(|r| r.agents.is_empty()));
+    }
+
+    #[test]
+    fn the_sessions_page_lists_every_session_and_writes_to_the_selected_one() {
+        use agents::{Agent, State::*};
+        let dir = git::tests::TestDir::new();
+        git::git(&dir.0, &["init", "--quiet", "--initial-branch=main", dir.0.join("shop").to_str().unwrap()]).unwrap();
+        let shop = dir.0.join("shop");
+        let mut app = App::new(dir.0.clone(), 2, false, false, Duration::ZERO, None);
+        app.root_display = "~/code".into();
+        app.rescan(false, false);
+        settle(&mut app);
+        let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        key(&mut app, KeyCode::Tab);
+        assert!(screen(&mut app).iter().any(|l| l.contains("No Claude, Codex or Antigravity sessions")));
+        key(&mut app, KeyCode::Char('m'));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+
+        // Two in the same repo, one in a worktree of it, and one that is in no repo at all.
+        let mut codex = session("b", Working, &shop, &shop);
+        codex.agent = Agent::Codex;
+        let mut loose = session("d", Idle, Path::new("/somewhere"), Path::new("/somewhere"));
+        loose.places.clear();
+        let all = vec![session("a", Idle, &shop, &shop), codex, session("c", Waiting, &dir.0.join("fix"), &shop), loose];
+        app.handle(listed(all.clone()));
+        let shown = screen(&mut app);
+        let at = |s: &[String], text: &str| s.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("no {text} in {s:#?}"));
+        assert!(at(&shown, "Needs you (1)") < at(&shown, "Task c  ⎇ fix") && at(&shown, "Task c") < at(&shown, "Working (1)"), "{shown:#?}");
+        assert!(at(&shown, "Working (1)") < at(&shown, "Codex        Task b") && at(&shown, "Task b") < at(&shown, "Idle (2)"), "{shown:#?}");
+        assert!(shown[at(&shown, "Task b")].contains("shop") && shown[at(&shown, "Task d")].contains("/somewhere"), "{shown:#?}");
+        // The page starts on the one that needs you, and stays on it when it no longer does.
+        app.load_exchange();
+        assert_eq!(app.session_pos().unwrap().1.id, "c");
+        let mut later = all.clone();
+        later[2].state = Idle;
+        app.handle(listed(later));
+        assert_eq!(app.session_pos().unwrap().1.id, "c");
+        app.handle(listed(all.clone()));
+
+        // What was said shows for the selected session only.
+        let said = |id: &str| Msg::Exchange { id: id.into(), exchange: agents::Exchange { asked: Some("Fix the cart".into()), replied: Some("Tests pass".into()) } };
+        app.handle(said("a"));
+        assert!(!screen(&mut app).iter().any(|l| l.contains("Fix the cart")));
+        app.handle(said("c"));
+        let shown = screen(&mut app);
+        assert!(at(&shown, "You asked") < at(&shown, "Fix the cart") && at(&shown, "Latest from it") < at(&shown, "Tests pass"), "{shown:#?}");
+
+        // → goes to the repo, and / finds a session by its agent.
+        key(&mut app, KeyCode::Right);
+        assert!(matches!(&app.view, View::Detail { path, .. } if *path == shop));
+        app.view = View::Sessions;
+        app.filter = "codex".into();
+        assert_eq!(app.sessions().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        key(&mut app, KeyCode::Esc);
+
+        // A message: an empty one isn't sent, and letters are text, not keys.
+        key(&mut app, KeyCode::Char('m'));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_some());
+        for c in "quit æøå".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        let shown = screen(&mut app);
+        assert!(shown.iter().any(|l| l.contains("quit æøå▏")) && shown.iter().any(|l| l.contains("waiting for your answer")), "{shown:#?}");
+        assert!(matches!(&app.modal, Some(Modal::Message { to, .. }) if to.id == "c"));
+        // It goes to the session it was written for, also when the list changes meanwhile.
+        app.handle(listed(vec![all[1].clone()]));
+        assert!(matches!(&app.modal, Some(Modal::Message { to, .. }) if to.id == "c"));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        app.handle(Msg::Sent { name: "Task c".into(), result: Err("it was closed".into()) });
+        assert_eq!(app.notice.as_deref(), Some("Not sent to \"Task c\": it was closed"));
     }
 
     #[test]
@@ -2617,16 +2950,16 @@ mod tests {
         let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         let warned = |app: &mut App| screen(app).iter().any(|l| l.contains("in the middle of a task here (Task a)"));
         app.modal = Some(Modal::Confirm { path: path.clone(), title: "", question: "Push?".into(), action: Action::Push });
-        app.handle(Msg::Agents(Ok(vec![session("a", Waiting, &path, &path)])));
+        app.handle(listed(vec![session("a", Waiting, &path, &path)]));
         assert!(!warned(&mut app), "a push leaves the files alone");
         app.modal = Some(Modal::Commit { path: path.clone(), message: "m".into(), push: false, generating: false, held_back: vec![], secret_tracked: vec![] });
         assert!(warned(&mut app));
-        app.handle(Msg::Agents(Ok(vec![session("a", Idle, &path, &path)])));
+        app.handle(listed(vec![session("a", Idle, &path, &path)]));
         assert!(!warned(&mut app), "it goes away when the agent is done");
         app.modal = None;
 
         // New changes wait for the agent before the AI gets them.
-        app.handle(Msg::Agents(Ok(vec![session("a", Working, &path, &path)])));
+        app.handle(listed(vec![session("a", Working, &path, &path)]));
         app.repos[0].settling = Instant::now().checked_sub(Duration::from_secs(60));
         app.summarize_settled();
         assert!(app.repos[0].settling.is_some());
