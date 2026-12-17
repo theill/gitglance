@@ -1,5 +1,6 @@
 use crate::git::{self, Activity, Status};
-use crate::{ai, App, BoardRow, Group, Modal, Period, Repo, SummaryState, View};
+use crate::agents::{Session, State};
+use crate::{ai, Action, App, BoardRow, Group, Modal, Period, Repo, SummaryState, View};
 use std::cmp::Reverse;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Cell, Clear, Padding, Paragraph, Row, Table, Wrap};
@@ -158,6 +159,7 @@ fn modal(f: &mut Frame, area: Rect, app: &mut App) {
                     format!("⚠ Includes changes to tracked secret-looking files: {}", secret_tracked.join(", ")).red().bold(),
                 ));
             }
+            lines.extend(agent_warning(r));
             lines.push(Line::raw(""));
             if message.is_empty() && *generating {
                 lines.push(Line::from(format!("{} Claude is drafting a message… (or just start typing)", spin(app.tick)).magenta()));
@@ -178,10 +180,15 @@ fn modal(f: &mut Frame, area: Rect, app: &mut App) {
             (" Commit ", lines)
         }
         Modal::Help { .. } => return,
-        Modal::Confirm { title, question, .. } => {
+        Modal::Confirm { title, question, path, action } => {
             let mut lines = vec![Line::raw("")];
             lines.extend(question.split('\n').map(|l| Line::from(l.to_string().bold())));
             lines.push(Line::raw(""));
+            // A push leaves the files alone, so an agent at work doesn't matter to it.
+            let warning = app.repo_idx(path).filter(|_| !matches!(action, Action::Push)).and_then(|i| agent_warning(&app.repos[i]));
+            if let Some(w) = warning {
+                lines.extend([w, Line::raw("")]);
+            }
             (*title, lines)
         }
     };
@@ -205,6 +212,42 @@ fn modal(f: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
+/// Said before a Git operation that would pick up or change files an agent is still working on.
+fn agent_warning(r: &Repo) -> Option<Line<'static>> {
+    let names: Vec<&str> = r.agents_mid_task().map(|s| s.name.as_str()).collect();
+    let who = match names[..] {
+        [] => return None,
+        [one] => format!("Claude is in the middle of a task here ({one})"),
+        _ => format!("{} Claude sessions are in the middle of a task here", names.len()),
+    };
+    Some(Line::from(format!("⚠ {who}, so files may be half-done").yellow().bold()))
+}
+
+/// What a session is up to: `◆ needs you`, `● working`, `○ idle 2h`.
+fn agent_state(s: &Session) -> Span<'static> {
+    match s.state {
+        State::Waiting => "◆ needs you".yellow().bold(),
+        State::Working => "● working".green(),
+        State::Idle => match s.active.map(ago) {
+            Some(a) if a != "now" => format!("○ idle {a}").dark_gray(),
+            _ => "○ idle".dark_gray(),
+        },
+    }
+}
+
+/// The session that most needs you, with `⎇` when it's in a worktree, and how many more there are.
+fn agent_cell(r: &Repo) -> Line<'static> {
+    let Some(a) = r.agents.first() else { return Line::raw("") };
+    let mut v = vec![agent_state(&a.session)];
+    if a.worktree.is_some() {
+        v.push("⎇".dark_gray());
+    }
+    if r.agents.len() > 1 {
+        v.push(format!("+{}", r.agents.len() - 1).dark_gray());
+    }
+    Line::from(spaced(v))
+}
+
 fn header(f: &mut Frame, area: Rect, app: &App) {
     let total = app.repos.len();
     let ignored = app.repos.iter().filter(|r| r.ignored).count();
@@ -221,6 +264,13 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
     ];
     if ignored > 0 {
         spans.push(format!(" · {ignored} ignored").dark_gray());
+    }
+    let (waiting, working) = app.agent_counts();
+    if waiting > 0 {
+        spans.push(format!("   ◆ {waiting} need{} you", if waiting == 1 { "s" } else { "" }).yellow().bold());
+    }
+    if working > 0 {
+        spans.push(format!("   ● {working} working").green());
     }
     if let Some(progress) = &app.syncing {
         spans.push(format!("   {} syncing {}/{}", spin(app.tick), progress.done, progress.total).cyan());
@@ -289,8 +339,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Repo details",
         &[
-            ("↑↓", "highlight a commit or file"),
+            ("↑↓", "highlight a session, commit or file"),
             ("⏎", "open it: git show, or the file's diff"),
+            ("", "on a session: continue it in a new window"),
             ("x", "discard the highlighted file's changes"),
             ("n / p", "next / previous repo"),
             ("s", "regenerate the AI summary"),
@@ -330,6 +381,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("●  •", "changed or new in the last minute / ten minutes"),
             ("S M ? U", "staged, modified, untracked, conflicts"),
             ("≡", "stashes"),
+            ("◆ ● ○", "Claude needs you / is working / is idle here"),
+            ("⎇", "that session is in a worktree of the repo"),
             ("↑N ↓N", "commits to push / to pull; ↑ marks an unpushed commit"),
             ("✓", "in sync with its upstream"),
             ("!", "sync all couldn't pull or push it; the reason is in SUMMARY"),
@@ -543,13 +596,18 @@ fn summary_cell(r: &Repo, tick: usize) -> Line<'static> {
         SummaryState::Done(t) => Line::from(ai::headline(t, &r.name).to_string()),
         SummaryState::Pending => Line::from(format!("{} summarizing…", spin(tick)).magenta()),
         SummaryState::Failed(e) => Line::from(format!("AI failed: {e}").red()),
+        SummaryState::None if r.settling.is_some() && r.agent_working() => {
+            Line::from("summarizing once the agent stops…".dark_gray())
+        }
         SummaryState::None if r.settling.is_some() => Line::from("summarizing once the changes settle…".dark_gray()),
         SummaryState::None if r.attention() => Line::from("press s to summarize".dark_gray()),
         SummaryState::None => Line::from("clean".dark_gray()),
     }
 }
 
-const COLUMNS: [&str; 7] = ["  REPO", "BRANCH", "STATE", "+/-", "SYNC", "AGE", "SUMMARY"];
+const COLUMNS: [&str; 8] = ["  REPO", "BRANCH", "STATE", "+/-", "SYNC", "AGE", "AGENT", "SUMMARY"];
+/// Left out of the list while no Claude session is in any listed repo.
+const AGENT: usize = 6;
 
 /// One list row as plain lines (one per column in `COLUMNS`), so the list can size each column to its content.
 fn row(r: &Repo, tick: usize, name_w: usize) -> Vec<Line<'static>> {
@@ -564,7 +622,7 @@ fn row(r: &Repo, tick: usize, name_w: usize) -> Vec<Line<'static>> {
     if r.ignored {
         let name = Line::from(vec!["  ".into(), Span::styled(trunc(&r.name, name_w), Style::new().dark_gray().crossed_out())]);
         let mut cells = vec![name];
-        cells.extend((0..5).map(|_| blank()));
+        cells.extend((0..6).map(|_| blank()));
         cells.push(Line::from("ignored  (x to un-ignore)".dark_gray()));
         return cells;
     }
@@ -574,6 +632,7 @@ fn row(r: &Repo, tick: usize, name_w: usize) -> Vec<Line<'static>> {
         Some(Err(e)) => {
             let mut cells = vec![name];
             cells.extend((0..5).map(|_| blank()));
+            cells.push(agent_cell(r));
             cells.push(Line::from(format!("git error: {e}").red()));
             return cells;
         }
@@ -599,6 +658,7 @@ fn row(r: &Repo, tick: usize, name_w: usize) -> Vec<Line<'static>> {
         Line::from(lines_spans(s)),
         Line::from(sync),
         Line::from(age),
+        agent_cell(r),
         summary_cell(r, tick),
     ]
 }
@@ -622,16 +682,23 @@ fn list(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let name_w = vis.iter().map(|&i| app.repos[i].name.chars().count()).max().unwrap_or(4).clamp(4, 30);
-    let cells: Vec<Vec<Line>> = vis.iter().map(|&i| row(&app.repos[i], app.tick, name_w)).collect();
+    let mut cells: Vec<Vec<Line>> = vis.iter().map(|&i| row(&app.repos[i], app.tick, name_w)).collect();
+    let mut columns = COLUMNS.to_vec();
+    if cells.iter().all(|r| r.get(AGENT).is_none_or(|c| c.width() == 0)) {
+        columns.remove(AGENT);
+        for r in cells.iter_mut().filter(|r| r.len() > AGENT) {
+            r.remove(AGENT);
+        }
+    }
     // Every column but the summary is as wide as its widest cell (or header); the summary gets the rest.
-    let mut widths: Vec<Constraint> = (0..COLUMNS.len() - 1)
+    let mut widths: Vec<Constraint> = (0..columns.len() - 1)
         .map(|c| {
             let content = cells.iter().filter_map(|r| r.get(c)).map(Line::width).max().unwrap_or(0);
-            Constraint::Length(content.max(COLUMNS[c].len()) as u16)
+            Constraint::Length(content.max(columns[c].len()) as u16)
         })
         .collect();
     widths.push(Constraint::Fill(1));
-    let header = Row::new(COLUMNS).style(Style::new().dark_gray().bold()).bottom_margin(0);
+    let header = Row::new(columns).style(Style::new().dark_gray().bold()).bottom_margin(0);
     let rows: Vec<Row> = cells.into_iter().map(|r| Row::new(r.into_iter().map(Cell::from))).collect();
     let table = Table::new(rows, widths)
         .header(header)
@@ -871,10 +938,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
     let View::Detail { ref path, scroll, sel } = app.view else { return };
     let Some(i) = app.repo_idx(&path.clone()) else { return };
     // A discarded or committed file can leave the highlight past the end: keep it on the last item instead.
-    let count = match &app.repos[i].status {
-        Some(Ok(s)) => crate::detail_items(s).len(),
-        _ => 0,
-    };
+    let count = crate::detail_items(&app.repos[i]).len();
     let sel = sel.filter(|_| count > 0).map(|s| s.min(count - 1));
     let (mut lines, items) = detail_lines(&app.repos[i], app.tick, sel);
     let area = if area.width >= SIDE_BY_SIDE {
@@ -1007,6 +1071,27 @@ fn detail_lines(r: &Repo, tick: usize, sel: Option<usize>) -> (Vec<Line<'static>
             lines.push(Line::from("Press s to summarize these changes with AI.".dark_gray()))
         }
         SummaryState::None => lines.push(Line::from("Nothing pending: everything is committed and pushed.".dark_gray())),
+    }
+
+    if !r.agents.is_empty() {
+        section(&mut lines, format!("Claude sessions ({})", r.agents.len()), "⏎ continues one in a new window");
+        for a in &r.agents {
+            let s = &a.session;
+            let mut l = vec![agent_state(s), "  ".into(), s.name.clone().into()];
+            if let (State::Waiting, Some(what)) = (s.state, &s.waiting_for) {
+                l.push(format!("  {what}").yellow());
+            }
+            if let Some(w) = &a.worktree {
+                l.push(format!("  ⎇ {}", w.file_name().unwrap_or_default().to_string_lossy()).magenta());
+            }
+            // It moved here by itself: `path` is canonical and the session's folder may not be.
+            if !s.cwd.canonicalize().is_ok_and(|c| c.starts_with(&r.path) || a.worktree.as_ref().is_some_and(|w| c.starts_with(w))) {
+                l.push(format!("  started in {}", crate::tilde(&s.cwd)).dark_gray());
+            }
+            let selected = sel == Some(items.len());
+            items.push(lines.len());
+            lines.push(item_line(l, selected));
+        }
     }
 
     if !s.incoming.is_empty() {

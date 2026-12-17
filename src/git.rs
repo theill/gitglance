@@ -558,7 +558,8 @@ pub enum SyncOutcome {
 }
 
 /// Fetch, then fast-forward a branch that is behind or push one that is ahead, without committing edits or rebasing unattended.
-pub fn sync(repo: &Path) -> Result<SyncOutcome, String> {
+/// `agent` says one is in the middle of a task here, so its files are left as they are: no pull.
+pub fn sync(repo: &Path, agent: bool) -> Result<SyncOutcome, String> {
     let s = status(repo)?;
     if s.initial {
         return Ok(SyncOutcome::Skipped);
@@ -589,6 +590,9 @@ pub fn sync(repo: &Path) -> Result<SyncOutcome, String> {
     }
     if s.behind > 0 && s.dirty() {
         return Ok(SyncOutcome::Blocked("commit or stash local changes before pulling".into()));
+    }
+    if s.behind > 0 && agent {
+        return Ok(SyncOutcome::Blocked("an agent is in the middle of a task here; u pulls anyway".into()));
     }
     if s.behind > 0 {
         // Integrate the upstream we just fetched. No second fetch or automatic stash is needed.
@@ -1011,9 +1015,10 @@ pub(crate) mod tests {
         commit(&peer, "incoming", "incoming");
         git(&peer, &["push"]).unwrap();
         assert_eq!(status(&local).unwrap().behind, 0, "counts are stale before fetch");
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Pulled(1)));
+        assert!(matches!(sync(&local, true).unwrap(), SyncOutcome::Blocked(m) if m.contains("agent")));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Pulled(1)));
         assert_eq!(head(&local), head(&peer));
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::UpToDate));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::UpToDate));
     }
 
     #[test]
@@ -1026,12 +1031,12 @@ pub(crate) mod tests {
         std::fs::write(local.join("untracked"), "untracked").unwrap();
         let before = git(&local, &["status", "--porcelain"]).unwrap();
         let local_head = head(&local);
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Pushed(2)));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Pushed(2)));
         assert_eq!(head(&remote), local_head);
         assert_eq!(head(&local), local_head);
         assert_eq!(git(&local, &["status", "--porcelain"]).unwrap(), before);
         assert_eq!(std::fs::read_to_string(local.join("base")).unwrap(), "uncommitted");
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::UpToDate));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::UpToDate));
     }
 
     #[test]
@@ -1040,7 +1045,7 @@ pub(crate) mod tests {
         let remote_head = head(&remote);
         commit(&local, "outgoing", "outgoing");
         git(&local, &["remote", "set-url", "--push", "origin", dir.0.join("missing.git").to_str().unwrap()]).unwrap();
-        assert!(sync(&local).err().unwrap().contains("push failed"));
+        assert!(sync(&local, false).err().unwrap().contains("push failed"));
         assert_eq!(head(&remote), remote_head);
     }
 
@@ -1051,7 +1056,7 @@ pub(crate) mod tests {
         commit(&peer, "incoming", "incoming");
         git(&peer, &["push"]).unwrap();
         let (local_head, remote_head) = (head(&local), head(&remote));
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Blocked(m) if m.contains("diverged")));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Blocked(m) if m.contains("diverged")));
         assert_eq!(head(&local), local_head);
         assert_eq!(head(&remote), remote_head);
         assert!(!rebase_in_progress(&local));
@@ -1064,7 +1069,7 @@ pub(crate) mod tests {
         git(&peer, &["push"]).unwrap();
         std::fs::write(local.join("base"), "local edit").unwrap();
         let before = head(&local);
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Blocked(m) if m.contains("local changes")));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Blocked(m) if m.contains("local changes")));
         assert_eq!(head(&local), before);
         assert_eq!(std::fs::read_to_string(local.join("base")).unwrap(), "local edit");
         assert_eq!(status(&local).unwrap().stashes, 0);
@@ -1075,12 +1080,12 @@ pub(crate) mod tests {
         let (_dir, remote, local, peer) = setup();
         git(&local, &["checkout", "-b", "feature"]).unwrap();
         commit(&local, "feature", "feature");
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Skipped));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Skipped));
         assert!(status(&local).unwrap().upstream.is_none());
         assert!(git(&remote, &["rev-parse", "--verify", "refs/heads/feature"]).is_err());
         git(&local, &["push", "--set-upstream", "origin", "feature"]).unwrap();
         git(&peer, &["push", "origin", "--delete", "feature"]).unwrap();
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Blocked(m) if m.contains("upstream no longer exists")));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Blocked(m) if m.contains("upstream no longer exists")));
         assert!(git(&remote, &["rev-parse", "--verify", "refs/heads/feature"]).is_err());
     }
 
@@ -1089,17 +1094,17 @@ pub(crate) mod tests {
         let (dir, _, local, _) = setup();
         commit(&local, "outgoing", "outgoing");
         git(&local, &["remote", "set-url", "origin", dir.0.join("missing.git").to_str().unwrap()]).unwrap();
-        assert!(sync(&local).err().unwrap().contains("fetch failed"));
+        assert!(sync(&local, false).err().unwrap().contains("fetch failed"));
     }
 
     #[test]
     fn sync_skips_detached_and_in_progress_repos() {
         let (_dir, _, local, _) = setup();
         git(&local, &["checkout", "--detach"]).unwrap();
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Skipped));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Skipped));
         git(&local, &["checkout", "main"]).unwrap();
         std::fs::create_dir(local.join(".git/rebase-merge")).unwrap();
-        assert!(matches!(sync(&local).unwrap(), SyncOutcome::Blocked(m) if m.contains("current Git operation")));
+        assert!(matches!(sync(&local, false).unwrap(), SyncOutcome::Blocked(m) if m.contains("current Git operation")));
     }
 
     #[test]

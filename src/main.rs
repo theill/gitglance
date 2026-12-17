@@ -1,3 +1,4 @@
+mod agents;
 mod ai;
 mod git;
 mod ignore;
@@ -57,6 +58,10 @@ one there (claude --continue). It opens in a new terminal window (xdg-terminal-e
 $TERMINAL, or Terminal.app on macOS), so gitglance stays live next to it; without a
 desktop it runs right here. Set GITGLANCE_AGENT_CMD to start something other than claude.
 
+Running Claude Code sessions show on the repo they work in (from `claude agents --json`):
+working, idle, or needs you. Committing, pulling or discarding in a repo warns while one is
+in the middle of a task there.
+
 AI summaries run `claude -p` (model from GITGLANCE_MODEL, default haiku) and are
 cached in ~/.cache/gitglance. Set GITGLANCE_AI_CMD to use any other command that
 reads a prompt on stdin and prints the answer.";
@@ -115,6 +120,15 @@ pub struct Repo {
     pub sync_issue: Option<String>,
     /// The newest commits on any branch, for the recent-commits view; `None` until a scan could read them.
     pub log: Option<Vec<git::LogCommit>>,
+    /// The Claude sessions at work in this repo, the ones that need you first.
+    pub agents: Vec<RepoAgent>,
+}
+
+#[derive(Clone)]
+pub struct RepoAgent {
+    pub session: agents::Session,
+    /// The worktree of this repo it works in, when that isn't this checkout.
+    pub worktree: Option<PathBuf>,
 }
 
 impl Repo {
@@ -144,6 +158,7 @@ impl Repo {
             ignored: false,
             sync_issue: None,
             log: None,
+            agents: Vec::new(),
         }
     }
 
@@ -158,9 +173,19 @@ impl Repo {
         }
     }
 
-    /// Belongs in the changes-only list: pending work, or a sync problem to look at.
+    /// Belongs in the changes-only list: pending work, a sync problem to look at, or an agent in the middle of a task.
     fn listed(&self) -> bool {
-        self.attention() || (!self.ignored && self.sync_issue.is_some())
+        self.attention() || (!self.ignored && (self.sync_issue.is_some() || self.agents.iter().any(|a| a.session.mid_task())))
+    }
+
+    /// The sessions in the middle of a task in this very checkout, whose files Git operations here would touch.
+    pub fn agents_mid_task(&self) -> impl Iterator<Item = &agents::Session> {
+        self.agents.iter().filter(|a| a.worktree.is_none() && a.session.mid_task()).map(|a| &a.session)
+    }
+
+    /// An agent may be editing files here right now, so what is there isn't finished.
+    pub fn agent_working(&self) -> bool {
+        self.agents_mid_task().any(|s| s.state == agents::State::Working)
     }
 }
 
@@ -185,6 +210,10 @@ enum Msg {
     Changed(Vec<PathBuf>),
     /// The watcher dropped events, so anything may have changed.
     ChangesLost,
+    /// The running Claude sessions.
+    Agents(Result<Vec<agents::Session>, String>),
+    /// A Claude session started, stopped or changed state.
+    AgentsTouched,
 }
 
 /// A Git write to run off the UI thread; it answers with the line for the notice.
@@ -249,14 +278,18 @@ fn keep_watching(mut w: notify::RecommendedWatcher, rx: mpsc::Receiver<WatchJob>
 
 /// What can be selected and opened on the detail page, in display order.
 pub enum Item {
+    /// A Claude session, by its id.
+    Session(String),
     Commit(String),
     File(git::FileChange),
 }
 
-pub fn detail_items(s: &git::Status) -> Vec<Item> {
-    s.incoming
+pub fn detail_items(r: &Repo) -> Vec<Item> {
+    let Some(Ok(s)) = &r.status else { return Vec::new() };
+    r.agents
         .iter()
-        .map(|c| Item::Commit(c.split('\t').next().unwrap_or_default().to_string()))
+        .map(|a| Item::Session(a.session.id.clone()))
+        .chain(s.incoming.iter().map(|c| Item::Commit(c.split('\t').next().unwrap_or_default().to_string())))
         .chain(s.unpushed.iter().map(|c| Item::Commit(c.split(' ').next().unwrap_or_default().to_string())))
         .chain(s.files.iter().cloned().map(Item::File))
         .collect()
@@ -281,6 +314,8 @@ pub enum Modal {
 #[derive(Clone)]
 pub enum Action {
     Push,
+    /// Fast-forward this many commits.
+    Pull(u32),
     Rebase,
     Discard(git::FileChange),
 }
@@ -292,6 +327,17 @@ pub enum View {
     Diff { title: String, lines: Vec<String>, scroll: u16, back: Box<View> },
     /// The newest commits across every repo, newest first (see `App::feed`).
     Commits,
+}
+
+impl View {
+    /// The highlight on a repo's details page, whether that page is on screen or behind a diff.
+    fn detail_sel(&mut self) -> Option<(&Path, &mut Option<usize>)> {
+        match self {
+            View::Detail { path, sel, .. } => Some((path, sel)),
+            View::Diff { back, .. } => back.detail_sel(),
+            _ => None,
+        }
+    }
 }
 
 /// How far back the recent-commits board looks.
@@ -367,6 +413,16 @@ pub struct Group {
 
 /// How many commits a repo shows on the board until it's unfolded.
 pub const FOLDED: usize = 3;
+
+/// A path as people write it, with `~` for the home folder.
+pub fn tilde(p: &Path) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let shown = p.to_string_lossy().into_owned();
+    match shown.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        _ => shown,
+    }
+}
 
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -461,6 +517,16 @@ pub struct App {
     /// A command to hand the terminal to, in a repo (an empty command means `$SHELL`). The run loop does it,
     /// since it owns the terminal.
     handoff: Option<(PathBuf, Vec<String>)>,
+    /// The running Claude sessions, in any folder; `Repo::agents` has the ones that belong to a repo.
+    sessions: Vec<agents::Session>,
+    /// When the sessions were last asked for; they are being read while `agents_reading`.
+    agents_checked: Option<Instant>,
+    agents_reading: bool,
+    /// Something changed since, as the watcher on Claude's session folder reported it.
+    agents_touched: bool,
+    agents_failed: bool,
+    /// Kept alive for its events; `None` without Claude or its session folder.
+    agents_watcher: Option<notify::RecommendedWatcher>,
     /// Summarize a repo's changes once it has been open on the detail page for `LINGER`.
     auto_summary: bool,
     /// The repo whose detail page was just opened, and when; cleared once the linger check ran.
@@ -495,12 +561,7 @@ impl App {
         }
         let ignore_file = ignore::Ignore::load(&root);
         let me = git::git(&root, &["config", "user.name"]).ok().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-        let home = std::env::var("HOME").unwrap_or_default();
-        let shown = root.to_string_lossy().into_owned();
-        let root_display = match shown.strip_prefix(&home) {
-            Some(rest) if !home.is_empty() => format!("~{rest}"),
-            _ => shown,
-        };
+        let root_display = tilde(&root);
         App {
             root,
             root_display,
@@ -542,6 +603,12 @@ impl App {
             rediscover_at: None,
             changes_lost: false,
             handoff: None,
+            sessions: Vec::new(),
+            agents_checked: None,
+            agents_reading: false,
+            agents_touched: false,
+            agents_failed: false,
+            agents_watcher: None,
             auto_summary,
             opened: None,
             tx,
@@ -746,6 +813,7 @@ impl App {
         if fetch {
             self.last_fetch = Some(Instant::now());
         }
+        self.agents_touched |= !quiet;
         self.reload_repos();
         let paths: Vec<PathBuf> = self
             .repos
@@ -787,6 +855,86 @@ impl App {
                 let _ = tx.send(WatchJob::Forget(r.path.clone()));
             }
         }
+        self.assign_agents();
+    }
+
+    /// Watches for Claude sessions starting, stopping and changing state.
+    fn watch_agents(&mut self) {
+        use notify::{EventKind, RecursiveMode, Watcher};
+        let tx = self.tx.clone();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if !matches!(res, Ok(notify::Event { kind: EventKind::Access(_), .. })) {
+                let _ = tx.send(Msg::AgentsTouched);
+            }
+        });
+        self.agents_watcher = watcher.ok().and_then(|mut w| w.watch(&agents::watch_dir(), RecursiveMode::NonRecursive).ok().map(|_| w));
+    }
+
+    /// Reads the Claude sessions again when one changed, and now and then regardless: a session that crashed, or that
+    /// moved to another repo while it works, changes nothing in the watched folder.
+    fn refresh_agents(&mut self) {
+        const GAP: Duration = Duration::from_secs(1);
+        let every = Duration::from_secs(if self.agents_watcher.is_some() { 30 } else { 10 });
+        let due = match self.agents_checked {
+            None => true,
+            // Paused, only a rescan you ask for reads them.
+            Some(t) => (self.agents_touched && t.elapsed() >= GAP) || (self.live && t.elapsed() >= every),
+        };
+        if !due || self.agents_reading {
+            return;
+        }
+        self.agents_reading = true;
+        self.agents_touched = false;
+        self.agents_checked = Some(Instant::now());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Agents(agents::list()));
+        });
+    }
+
+    /// Hands each repo the sessions at work in it. The highlight on an open details page stays on what it was on.
+    fn assign_agents(&mut self) {
+        let open = self.view.detail_sel().and_then(|(p, sel)| Some((p.to_path_buf(), (*sel)?)));
+        let before: Option<Vec<String>> = open
+            .as_ref()
+            .and_then(|(p, _)| self.repo_idx(p))
+            .map(|i| self.repos[i].agents.iter().map(|a| a.session.id.clone()).collect());
+        let paths: Vec<PathBuf> = self.repos.iter().map(|r| r.path.clone()).collect();
+        for r in &mut self.repos {
+            r.agents.clear();
+        }
+        for s in &self.sessions {
+            for p in &s.places {
+                let Some((path, here)) = agents::owner(paths.iter().map(PathBuf::as_path), p) else { continue };
+                let Some(r) = self.repos.iter_mut().find(|r| r.path == path) else { continue };
+                if !r.agents.iter().any(|a| a.session.id == s.id) {
+                    r.agents.push(RepoAgent { session: s.clone(), worktree: (!here).then(|| p.checkout.clone()) });
+                }
+            }
+        }
+        for r in &mut self.repos {
+            r.agents.sort_by_key(|a| (a.session.state, Reverse(a.session.active)));
+        }
+        let (Some((path, sel)), Some(before)) = (open, before) else { return };
+        let Some(i) = self.repo_idx(&path) else { return };
+        let now = &self.repos[i].agents;
+        let moved = match before.get(sel) {
+            Some(id) => now.iter().position(|a| a.session.id == *id),
+            None => Some(sel - before.len() + now.len()),
+        };
+        if let Some((_, sel)) = self.view.detail_sel() {
+            *sel = moved;
+        }
+    }
+
+    /// How many sessions in the listed repos are waiting for you, and how many are working.
+    pub fn agent_counts(&self) -> (usize, usize) {
+        let mut seen = HashMap::new();
+        for a in self.repos.iter().filter(|r| !r.ignored).flat_map(|r| &r.agents) {
+            seen.insert(a.session.id.as_str(), a.session.state);
+        }
+        let count = |state| seen.values().filter(|&&s| s == state).count();
+        (count(agents::State::Waiting), count(agents::State::Working))
     }
 
     /// Watches the repos for changes, so the live refresh only re-checks repos that changed and costs nothing while
@@ -960,12 +1108,12 @@ impl App {
         }
     }
 
-    /// Summarizes changes the live refresh found once they have stayed the same for `SETTLE`, so an agent that is
-    /// still editing doesn't cause a call per re-check. A failed summary is not retried until the changes move again.
+    /// Summarizes changes the live refresh found once they have stayed the same for `SETTLE` and no Claude session is
+    /// working on them, so an agent that is still editing doesn't cause a call per re-check. A failed summary is not retried until the changes move again.
     fn summarize_settled(&mut self) {
         const SETTLE: Duration = Duration::from_secs(10);
         for i in 0..self.repos.len() {
-            if !self.repos[i].settling.is_some_and(|t| t.elapsed() >= SETTLE) {
+            if !self.repos[i].settling.is_some_and(|t| t.elapsed() >= SETTLE) || self.repos[i].agent_working() {
                 continue;
             }
             let r = &mut self.repos[i];
@@ -1091,9 +1239,13 @@ impl App {
         let behind = s.behind;
         let plural = |n: u32| if n == 1 { "" } else { "s" };
         if s.ahead == 0 {
-            self.start_op(r.path.clone(), "pull", move |p| {
-                git::pull(p, false).map(|_| format!("pulled {behind} commit{}", plural(behind)))
-            });
+            let path = r.path.clone();
+            if r.agents_mid_task().next().is_some() {
+                let question = format!("Pull {behind} commit{} into {} now?", plural(behind), s.branch);
+                self.modal = Some(Modal::Confirm { path, title: " Pull ", question, action: Action::Pull(behind) });
+            } else {
+                self.pull(path, behind);
+            }
             return;
         }
         let question = format!(
@@ -1106,6 +1258,12 @@ impl App {
             plural(s.ahead),
         );
         self.modal = Some(Modal::Confirm { path: r.path.clone(), title: " Update ", question, action: Action::Rebase });
+    }
+
+    fn pull(&mut self, path: PathBuf, behind: u32) {
+        self.start_op(path, "pull", move |p| {
+            git::pull(p, false).map(|_| format!("pulled {behind} commit{}", if behind == 1 { "" } else { "s" }))
+        });
     }
 
     /// Runs a git operation off the UI thread, then rescans the repo. One already running in the repo (a pull, or
@@ -1179,7 +1337,9 @@ impl App {
             return;
         }
         self.sync_requested = false;
-        let paths: Vec<_> = self.repos.iter().filter(|r| !r.ignored).map(|r| r.path.clone()).collect();
+        // Files aren't changed under an agent that is in the middle of something.
+        let paths: Vec<_> =
+            self.repos.iter().filter(|r| !r.ignored).map(|r| (r.path.clone(), r.agents_mid_task().next().is_some())).collect();
         if paths.is_empty() {
             self.notice = Some("No non-ignored repositories to sync".into());
             return;
@@ -1197,8 +1357,8 @@ impl App {
         for _ in 0..workers {
             let (jobs, tx) = (jobs.clone(), self.tx.clone());
             thread::spawn(move || loop {
-                let Some(path) = jobs.lock().unwrap().pop() else { break };
-                let result = git::sync(&path);
+                let Some((path, agent)) = jobs.lock().unwrap().pop() else { break };
+                let result = git::sync(&path, agent);
                 if tx.send(Msg::Synced { path, result }).is_err() {
                     break;
                 }
@@ -1268,6 +1428,7 @@ impl App {
                     match action {
                         Action::Discard(f) => self.start_op(path, "discard", move |p| git::discard(p, &f)),
                         Action::Push => self.start_op(path, "push", |p| git::status(p).and_then(|s| git::push(p, &s))),
+                        Action::Pull(behind) => self.pull(path, behind),
                         Action::Rebase => self.start_op(path, "rebase", |p| {
                             git::pull(p, true).map(|_| "rebased onto upstream, press P to push".to_string())
                         }),
@@ -1362,6 +1523,9 @@ impl App {
         };
         if behind > 0 {
             t.push_str(&format!(" · ↓{behind}"));
+        }
+        if let (n @ 1.., _) = self.agent_counts() {
+            t.insert_str(0, &format!("◆ {n} need{} you · ", if n == 1 { "s" } else { "" }));
         }
         format!("{t} · gitglance {}", self.root_display)
     }
@@ -1477,6 +1641,18 @@ impl App {
                 }
             }
             Msg::ChangesLost => self.changes_lost = true,
+            Msg::AgentsTouched => self.agents_touched |= self.live,
+            Msg::Agents(result) => {
+                self.agents_reading = false;
+                // A failed read leaves none rather than old ones, which could say "working" forever. Said once.
+                self.sessions = result.unwrap_or_else(|e| {
+                    if !std::mem::replace(&mut self.agents_failed, true) {
+                        self.notice = Some(format!("Can't list Claude sessions: {e}"));
+                    }
+                    Vec::new()
+                });
+                self.assign_agents();
+            }
             Msg::Activity { path, result } => {
                 if let Some(i) = self.repo_idx(&path) {
                     self.repos[i].activity = Some(result);
@@ -1556,6 +1732,7 @@ impl App {
         let r = &self.repos[i];
         let Some(Ok(s)) = &r.status else { return };
         let (title, text) = match &item {
+            Item::Session(id) => return self.open_session(i, id),
             Item::Commit(hash) => (format!("{} · {hash}", r.name), git::show(&r.path, hash)),
             Item::File(f) => (format!("{} · {}", r.name, f.path), git::file_diff(&r.path, s.initial, f)),
         };
@@ -1591,6 +1768,29 @@ impl App {
             Ok(true) => format!("{what} for {} in a new window", r.name),
             Ok(false) => {
                 self.handoff = Some((r.path.clone(), cmd));
+                return;
+            }
+            Err(e) => format!("Could not open a terminal window: {e}"),
+        });
+    }
+
+    /// Continues a running session in a new terminal window. One that runs in a terminal or an app can't be in two
+    /// places at once, so that is a copy with the conversation so far; a background one is simply attached to.
+    fn open_session(&mut self, i: usize, id: &str) {
+        let Some(s) = self.repos[i].agents.iter().map(|a| &a.session).find(|s| s.id == id) else { return };
+        let (args, done) = match &s.attach {
+            Some(short) => (vec!["attach", short], format!("Attached to \"{}\" in a new window", s.name)),
+            None => (
+                vec!["--resume", id, "--fork-session"],
+                format!("Opened a copy of \"{}\" in a new window; the original is still open where it was", s.name),
+            ),
+        };
+        let cmd: Vec<String> = std::iter::once("claude").chain(args).map(String::from).collect();
+        // Claude looks a conversation up by the folder it was started in.
+        self.notice = Some(match launch_in_window(&s.cwd, &format!("{} · agent", s.name), &cmd) {
+            Ok(true) => done,
+            Ok(false) => {
+                self.handoff = Some((s.cwd.clone(), cmd));
                 return;
             }
             Err(e) => format!("Could not open a terminal window: {e}"),
@@ -1778,10 +1978,7 @@ impl App {
     fn detail_key(&mut self, k: KeyEvent) -> bool {
         let View::Detail { path, .. } = &self.view else { return false };
         let path = path.clone();
-        let items = match self.repo_idx(&path).map(|i| &self.repos[i].status) {
-            Some(Some(Ok(s))) => detail_items(s),
-            _ => Vec::new(),
-        };
+        let items = self.repo_idx(&path).map(|i| detail_items(&self.repos[i])).unwrap_or_default();
         let n = items.len();
         let View::Detail { scroll, sel, .. } = &mut self.view else { return false };
         // Moves the highlight through commits and files; scrolls instead when there is nothing to select.
@@ -1993,6 +2190,10 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
     let mut changed = true;
     let mut drawn = Instant::now();
     let mut themed = Instant::now();
+    let agents = on_path("claude");
+    if agents {
+        app.watch_agents();
+    }
     loop {
         while let Ok(msg) = app.rx.try_recv() {
             app.handle(msg);
@@ -2010,6 +2211,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
             changed |= theme::recheck();
         }
         app.refresh_if_due();
+        if agents {
+            app.refresh_agents();
+        }
         app.summarize_if_lingering();
         app.summarize_settled();
         let t = app.window_title();
@@ -2373,6 +2577,136 @@ mod tests {
         assert!(!path.join("b.txt").exists());
     }
 
+    fn session(id: &str, state: agents::State, checkout: &Path, repo: &Path) -> agents::Session {
+        agents::Session {
+            id: id.into(),
+            attach: None,
+            name: format!("Task {id}"),
+            state,
+            waiting_for: None,
+            cwd: checkout.to_path_buf(),
+            places: vec![agents::Place { checkout: checkout.to_path_buf(), repo: repo.to_path_buf() }],
+            active: Some(unix_now() - 7_300),
+        }
+    }
+
+    #[test]
+    fn sessions_show_on_their_repo_and_keep_the_highlight_where_it_was() {
+        use agents::State::*;
+        let dir = git::tests::TestDir::new();
+        for name in ["clean", "dirty", "other"] {
+            git::git(&dir.0, &["init", "--quiet", "--initial-branch=main", dir.0.join(name).to_str().unwrap()]).unwrap();
+        }
+        let (clean, dirty, wt) = (dir.0.join("clean"), dir.0.join("dirty"), dir.0.join("elsewhere"));
+        std::fs::write(dirty.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dirty.join("b.txt"), "b\n").unwrap();
+        let mut app = App::new(dir.0.clone(), 2, false, false, Duration::ZERO, None);
+        app.root_display = "~/code".into();
+        app.rescan(false, false);
+        settle(&mut app);
+        let row = |app: &mut App, name: &str| {
+            screen(app).into_iter().find(|l| l.trim_start_matches([' ', '▌', '●']).starts_with(name)).unwrap_or_default()
+        };
+        assert!(!screen(&mut app).iter().any(|l| l.contains("AGENT")), "no column without sessions");
+        assert!(row(&mut app, "clean").is_empty());
+
+        app.handle(Msg::Agents(Ok(vec![
+            session("idle", Idle, &dirty, &dirty),
+            session("busy", Working, &dirty, &dirty),
+            session("asks", Waiting, &wt, &clean),
+            session("gone", Working, Path::new("/nowhere"), Path::new("/nowhere")),
+        ])));
+        let shown = screen(&mut app);
+        assert!(shown.iter().any(|l| l.contains("AGENT")), "{shown:#?}");
+        assert!(shown[0].contains("◆ 1 needs you") && shown[0].contains("● 1 working"), "{}", shown[0]);
+        assert!(app.window_title().starts_with("◆ 1 needs you · 1 pending"), "{}", app.window_title());
+        assert!(row(&mut app, "dirty").contains("● working +1"));
+        // A clean repo is listed while an agent is at it, and a worktree is told apart from the checkout.
+        assert!(row(&mut app, "clean").contains("◆ needs you ⎇"));
+        assert!(row(&mut app, "other").is_empty());
+
+        let i = app.repo_idx(&dirty).unwrap();
+        assert_eq!(app.repos[app.repo_idx(&clean).unwrap()].agents_mid_task().count(), 0, "the worktree's files are its own");
+        app.open_detail(i);
+        let shown = screen(&mut app).join("\n");
+        assert!(shown.contains("Claude sessions (2)") && shown.contains("○ idle 2h  Task idle"), "{shown}");
+        let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        // Past the two sessions and a.txt, to b.txt.
+        for _ in 0..4 {
+            key(&mut app, KeyCode::Down);
+        }
+        let highlighted = |app: &mut App| {
+            let shown = screen(app);
+            shown.iter().find(|l| l.contains('▌')).cloned().unwrap_or_default()
+        };
+        assert!(highlighted(&mut app).contains("b.txt"));
+        app.handle(Msg::Agents(Ok(vec![session("idle", Idle, &dirty, &dirty)])));
+        assert!(highlighted(&mut app).contains("b.txt"), "a session that ended doesn't move the highlight to another file");
+        // On a session, it follows that session, also behind another page.
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        assert!(highlighted(&mut app).contains("Task idle"));
+        key(&mut app, KeyCode::Char('d'));
+        app.handle(Msg::Agents(Ok(vec![session("idle", Idle, &dirty, &dirty), session("busy", Working, &dirty, &dirty)])));
+        key(&mut app, KeyCode::Esc);
+        assert!(highlighted(&mut app).contains("Task idle"));
+        // x is for files.
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.modal.is_none());
+        // Without an answer there are no sessions, rather than old ones.
+        app.handle(Msg::Agents(Err("too old".into())));
+        assert!(app.notice.as_deref().unwrap().contains("too old"));
+        assert!(app.repos.iter().all(|r| r.agents.is_empty()));
+    }
+
+    #[test]
+    fn git_operations_warn_while_an_agent_is_mid_task() {
+        use agents::State::*;
+        let dir = git::tests::TestDir::new();
+        let c = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        let (up, path) = (dir.0.join("up"), dir.0.join("work/repo"));
+        let commit = |msg: &str| git::git(&up, &[&c[..], &["commit", "-q", "--allow-empty", "-m", msg]].concat()).unwrap();
+        git::git(&dir.0, &["init", "--quiet", "--initial-branch=main", up.to_str().unwrap()]).unwrap();
+        commit("one");
+        git::git(&dir.0, &["clone", "-q", up.to_str().unwrap(), path.to_str().unwrap()]).unwrap();
+        commit("two");
+        git::git(&path, &["fetch", "-q"]).unwrap();
+        std::fs::write(path.join("new.txt"), "x\n").unwrap();
+        let mut app = App::new(dir.0.join("work"), 2, false, true, Duration::ZERO, None);
+        app.rescan(false, false);
+        settle(&mut app);
+        let key = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let warned = |app: &mut App| screen(app).iter().any(|l| l.contains("in the middle of a task here (Task a)"));
+        app.modal = Some(Modal::Confirm { path: path.clone(), title: "", question: "Push?".into(), action: Action::Push });
+        app.handle(Msg::Agents(Ok(vec![session("a", Waiting, &path, &path)])));
+        assert!(!warned(&mut app), "a push leaves the files alone");
+        app.modal = Some(Modal::Commit { path: path.clone(), message: "m".into(), push: false, generating: false, held_back: vec![], secret_tracked: vec![] });
+        assert!(warned(&mut app));
+        app.handle(Msg::Agents(Ok(vec![session("a", Idle, &path, &path)])));
+        assert!(!warned(&mut app), "it goes away when the agent is done");
+        app.modal = None;
+
+        // New changes wait for the agent before the AI gets them.
+        app.handle(Msg::Agents(Ok(vec![session("a", Working, &path, &path)])));
+        app.repos[0].settling = Instant::now().checked_sub(Duration::from_secs(60));
+        app.summarize_settled();
+        assert!(app.repos[0].settling.is_some());
+        assert!(screen(&mut app).iter().any(|l| l.contains("once the agent stops")));
+        app.repos[0].settling = None;
+
+        // A fast-forward asks first, and only then.
+        key(&mut app, KeyCode::Char('u'));
+        assert!(warned(&mut app) && app.operating.is_empty());
+        key(&mut app, KeyCode::Char('n'));
+        assert!(app.modal.is_none() && app.operating.is_empty());
+        key(&mut app, KeyCode::Char('u'));
+        key(&mut app, KeyCode::Char('y'));
+        while !app.operating.is_empty() || app.repos.iter().any(|r| r.busy || r.checking) {
+            app.handle(app.rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert!(matches!(&app.repos[0].status, Some(Ok(s)) if s.behind == 0), "{:?}", app.notice);
+    }
+
     #[test]
     fn git_writes_in_a_busy_repo_wait_their_turn_and_other_repos_go_ahead() {
         let dir = git::tests::TestDir::new();
@@ -2401,6 +2735,8 @@ mod tests {
         app.start_op(one.clone(), "commit", log("commit"));
         app.start_op(one.clone(), "push", log("push"));
         assert_eq!(app.queued_count(), 2);
+        // A temporary folder's path can be long enough to push the rest off the header.
+        app.root_display = "~/code".into();
         assert!(app.notice.as_deref().unwrap().contains("push queued, it runs after 1 queued before it"), "{:?}", app.notice);
         assert!(screen(&mut app)[0].contains("2 Git operations queued"));
         // Another repo doesn't wait.
